@@ -337,3 +337,35 @@ def test_m12_m13_m14_server_csv_export_credit_memo_and_fallback_endpoint(tmp_pat
         assert turn["ok"] is True
         assert "4111" not in str(turn)
         assert "PCI_CARD" in turn["meta"].get("pii_redacted", []) or "4111" not in turn["reply"]
+
+
+def test_us_market_utils_mutation_boundaries() -> None:
+    # Luhn boundary: card with digit 9 doubled (18-9=9) vs non-Luhn invalid card vs short digits
+    # 4532015112830366 is a standard synthetic Luhn-valid Visa test number (has doubled digits > 9 and <= 9)
+    red_card, lbl_card = redact_sensitive_pii("Pay with 4532-0151-1283-0366 please")
+    assert "[REDACTED-CARD]" in red_card and "PCI_CARD" in lbl_card
+    # Invalid Luhn (last digit +1) must NOT be falsely redacted as PCI card
+    ok_non_luhn, lbl_non = redact_sensitive_pii("Order ref 4532-0151-1283-0367 ok")
+    assert "4532-0151-1283-0367" in ok_non_luhn and "PCI_CARD" not in lbl_non
+    # Labeled SSN & bank account at non-zero string offset
+    red_off, lbl_off = redact_sensitive_pii("Vendor note ssn: 123456789 and account 9876543210")
+    assert red_off.startswith("Vendor note ssn: [REDACTED-SSN]")
+    assert "[REDACTED-BANK]" in red_off and {"SSN", "BANK_ACCOUNT_NUMBER"} <= set(lbl_off)
+
+    # Whitespace / empty guards
+    assert detect_payment_method("   ") == "unspecified"
+    assert parse_mileage_deduction("   ") is None
+
+    # 8kHz confusable exact boundaries (non-USD, 0 cents, negative)
+    assert has_8khz_confusable_amount(1500, "VND") is False
+    assert has_8khz_confusable_amount(0, "USD") is False
+    assert has_8khz_confusable_amount(-1500, "USD") is False
+
+    # Fractional mileage arithmetic + exact ceiling (0, 12.5, 5000.0, 5000.1)
+    m_frac = parse_mileage_deduction("Drove 12.5 miles to job site", as_of_month=10)
+    assert m_frac is not None and m_frac[0] == 12.5 and m_frac[2] == 950  # 12.5 * 76c = $9.50
+    assert parse_mileage_deduction("Drove 0 miles to site", as_of_month=10) is None
+    m_ceil = parse_mileage_deduction("Drove 5000 miles to site", as_of_month=10)
+    assert m_ceil is not None and m_ceil[2] == 380_000
+    assert parse_mileage_deduction("Drove 5000.1 miles to site", as_of_month=10) is None
+
