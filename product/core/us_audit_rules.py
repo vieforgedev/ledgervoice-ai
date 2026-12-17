@@ -702,8 +702,12 @@ _TOTAL_RE = re.compile(
     r"(?:total|tổng)\s+(?:of\s+|là\s+)?\$?(\d[\d,]*(?:\.\d{1,2})?)",
     re.IGNORECASE,
 )
+_EXPLICIT_CURRENCY_RE = re.compile(
+    r"(?:(?:\$|usd\s*)(\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2})|(?<![A-Za-z0-9#.])(\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2})\s*(?:dollars?|dólares?|dolares?|usd|đô|do|đồng|dong|vnd)\b)",
+    re.IGNORECASE,
+)
 _SINGLE_AMOUNT_RE = re.compile(
-    r"(?:\$|usd\s*|dollars?\s*|dólares?\s*|đô\s*|đồng\s*|vnd\s*)?(\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2})\s*(?:dollars?|dólares?|usd|đô|đồng|vnd)?",
+    r"(?<![A-Za-z0-9#.])(\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _MERCHANT_AFTER_VERB_RE = re.compile(
@@ -828,9 +832,16 @@ def parse_spoken_entry_deterministic(
             claimed_line_total_minor=claimed_minor,
         )
     else:
-        nums = [m.group(1) for m in _SINGLE_AMOUNT_RE.finditer(text) if any(ch.isdigit() for ch in m.group(1))]
+        # Prioritize explicit currency-tagged amounts ($54.75, 450 dollars) over stray numbers in vendor/store names
+        explicit_nums = [
+            (m.group(1) or m.group(2))
+            for m in _EXPLICIT_CURRENCY_RE.finditer(text)
+            if (m.group(1) or m.group(2))
+        ]
+        bare_nums = [m.group(1) for m in _SINGLE_AMOUNT_RE.finditer(text) if any(ch.isdigit() for ch in m.group(1))]
+        cand_nums = explicit_nums if explicit_nums else bare_nums
         # Filter out pure-year or tax-form tokens like 1099, 2026, W-9
-        money_nums = [n for n in nums if n not in {"1099", "2026", "2027", "9"}]
+        money_nums = [n for n in cand_nums if n not in {"1099", "2026", "2027", "9"}]
         if not money_nums:
             return None
         amount_minor = _parse_number_to_minor(money_nums[0], currency)

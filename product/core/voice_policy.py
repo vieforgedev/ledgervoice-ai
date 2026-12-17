@@ -26,13 +26,29 @@ _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 _JSON_OBJECT_RE = re.compile(r"\{[^{}]*:[^{}]*\}")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _MD_SYNTAX_RE = re.compile(r"[*_~#>|{}\[\]]+")
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u00ad\u061c]")
+_CONFUSABLE_SECURITY_MAP = str.maketrans(
+    {
+        "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H",
+        "\u0406": "I", "\u0408": "J", "\u041a": "K", "\u041c": "M", "\u041e": "O",
+        "\u0420": "P", "\u0405": "S", "\u0422": "T", "\u0425": "X", "\u0423": "Y",
+        "\u0430": "a", "\u0441": "c", "\u0435": "e", "\u0456": "i", "\u0458": "j",
+        "\u043e": "o", "\u0440": "p", "\u0455": "s", "\u0445": "x", "\u0443": "y",
+        "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H",
+        "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
+        "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+        "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03bd": "v",
+    }
+)
+
 
 def fold_vietnamese_ascii(text: str) -> str:
-    """Fold Unicode diacritics and Vietnamese đ/Đ to plain ASCII lowercase for resilient STT matching."""
+    """Fold NFKC fullwidth, BiDi/ZWSP, Cyrillic/Greek homoglyphs & Vietnamese diacritics to ASCII lowercase."""
     if not text:
         return ""
-    replaced = text.replace("đ", "d").replace("Đ", "D")
+    nfkc = unicodedata.normalize("NFKC", text)
+    cleaned = _ZERO_WIDTH_RE.sub("", nfkc).translate(_CONFUSABLE_SECURITY_MAP)
+    replaced = cleaned.replace("đ", "d").replace("Đ", "D")
     decomposed = unicodedata.normalize("NFKD", replaced)
     stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return " ".join(stripped.lower().split())

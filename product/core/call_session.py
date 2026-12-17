@@ -57,10 +57,12 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def _csv_safe_text(value: Any) -> str:
-    """Neutralize OWASP CSV/Excel Formula Injection on user-controlled text columns."""
-    s = str(value if value is not None else "")
-    if not s:
+    """Neutralize OWASP CSV/Excel Formula & Newline Breakout Injection on text columns."""
+    raw = str(value if value is not None else "")
+    if not raw:
         return ""
+    # Fold CR/LF to spaces so embedded newlines can NEVER break out into a new formula row
+    s = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     if s[0] in _CSV_FORMULA_PREFIXES or s.lstrip(" ")[0:1] in _CSV_FORMULA_PREFIXES:
         return "'" + s
     return s

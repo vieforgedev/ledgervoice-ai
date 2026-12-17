@@ -73,10 +73,10 @@ _MIDCALL_CORRECTION_RE = re.compile(
     re.IGNORECASE,
 )
 _VOICE_QUERY_VENDOR_RE = re.compile(
-    r"(?:how\s+much\s+(?:have\s+i|did\s+i|we)\s+(?:paid|pay|spend|spent)\s+(?:to\s+|for\s+|on\s+)?([a-z0-9 '&.-]{2,40}?)(?:\s+(?:this\s+year|so\s+far|ytd|total))?\??$"
-    r"|(?:ytd|total|1099)\s+(?:for|to|status\s+for)\s+([a-z0-9 '&.-]{2,40}?)\??$"
-    r"|(?:nam\s+nay|tong\s+cong|da)\s+(?:tra|chi)\s+(?:cho\s+)?([a-z0-9 '&.-]{2,40}?)\s+(?:bao\s+nhieu|may\s+do)"
-    r"|cuanto\s+(?:pague|he\s+pagado)\s+a\s+([a-z0-9 '&.-]{2,40}?)\??$)",
+    r"(?:how\s+much\s+(?:have\s+i|did\s+i|we)\s+(?:paid|pay|spend|spent)\s+(?:to\s+|for\s+|on\s+)?(.{2,60}?)(?:\s+(?:this\s+year|so\s+far|ytd|total))?\??$"
+    r"|(?:ytd|total|1099)\s+(?:for|to|status\s+for)\s+(.{2,60}?)\??$"
+    r"|(?:nam\s+nay|tong\s+cong|da)\s+(?:tra|chi)\s+(?:cho\s+)?(.{2,60}?)\s+(?:bao\s+nhieu|may\s+do)"
+    r"|cuanto\s+(?:pague|he\s+pagado)\s+a\s+(.{2,60}?)\??$)",
     re.IGNORECASE,
 )
 _VOICE_QUERY_SUMMARY_RE = re.compile(

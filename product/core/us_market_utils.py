@@ -44,7 +44,7 @@ _US_TZ_FALLBACK_HOURS: dict[str, int] = {
     "UTC": 0,
 }
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u00ad\u061c]")
 _LEGAL_SUFFIX_RE = re.compile(
     r"\b(?:l\.?l\.?c\.?|inc\.?|incorporated|corp\.?|corporation|co\.?|company|ltd\.?|limited|p\.?l\.?l\.?c\.?|l\.?l\.?p\.?|l\.?p\.?)\b\.?",
     re.IGNORECASE,
@@ -181,12 +181,13 @@ def _passes_luhn(digits: str) -> bool:
 
 
 def redact_sensitive_pii(text: str) -> tuple[str, tuple[str, ...]]:
-    """Scrub PCI credit cards (Luhn), U.S. SSNs, and raw bank numbers before LLM/DB/WS (M06)."""
+    """Scrub PCI credit cards (Luhn), U.S. SSNs, CVV, EIN, and bank numbers before LLM/DB/WS (M06)."""
     if not text:
         return "", ()
 
     labels: list[str] = []
-    redacted = text
+    # Normalize NFKC first so Fullwidth digits (e.g., ４１１１ or １０４－１４－１０６８) cannot evade redaction
+    redacted = unicodedata.normalize("NFKC", text)
 
     # 1. Luhn-valid payment card numbers (13-19 digits)
     def _replace_card(match: re.Match[str]) -> str:
@@ -283,6 +284,62 @@ _VI_TRIEU_RUOI_RE = re.compile(r"\b(\d{1,4})\s*(?:triệu|trieu)\s*(?:rưỡi|ru
 _VI_TRIEU_RE = re.compile(r"\b(\d{1,4}(?:\.\d{1,2})?)\s*(?:triệu|trieu)\b", re.IGNORECASE)
 _VI_NGHIN_RE = re.compile(r"\b(\d{1,5}(?:\.\d{1,2})?)\s*(?:nghìn|nghin|ngàn|ngan)\b", re.IGNORECASE)
 
+_EN_UNITS: dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+_EN_TENS: dict[str, int] = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_EN_WORD_NUM_RE = re.compile(
+    r"\b((?:(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)(?:[\s-]+(?:and[\s-]+)?){0,1})+)\b(?=\s+(?:dollars?|bucks?|cents?)\b)",
+    re.IGNORECASE,
+)
+_EXTRA_BILINGUAL_WORDS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bcuatro\s+cincuenta\b", re.IGNORECASE), "450"),
+    (re.compile(r"\btres\s+cincuenta\b", re.IGNORECASE), "350"),
+    (re.compile(r"\bdos\s+cincuenta\b", re.IGNORECASE), "250"),
+    (re.compile(r"\bmil\s+quinientos\b", re.IGNORECASE), "1500"),
+    (re.compile(r"\bdos\s+mil\b", re.IGNORECASE), "2000"),
+    (re.compile(r"\bdoscientos\b", re.IGNORECASE), "200"),
+    (re.compile(r"\b(?:một|mot)\s+(?:trăm|tram)\b", re.IGNORECASE), "100"),
+    (re.compile(r"\b(?:hai)\s+(?:trăm|tram)\b", re.IGNORECASE), "200"),
+    (re.compile(r"\b(?:ba)\s+(?:trăm|tram)\b", re.IGNORECASE), "300"),
+    (re.compile(r"\b(?:bốn|bon)\s+(?:trăm|tram)\b", re.IGNORECASE), "400"),
+    (re.compile(r"\b(?:năm|nam)\s+(?:trăm|tram)\b", re.IGNORECASE), "500"),
+)
+
+
+def _words_to_int_en(phrase: str) -> int | None:
+    tokens = [t for t in re.split(r"[\s-]+", phrase.strip().lower()) if t and t != "and"]
+    if not tokens:
+        return None
+    total = 0
+    current = 0
+    matched_any = False
+    for tok in tokens:
+        if tok in _EN_UNITS:
+            current += _EN_UNITS[tok]
+            matched_any = True
+        elif tok in _EN_TENS:
+            current += _EN_TENS[tok]
+            matched_any = True
+        elif tok == "hundred":
+            current = (current or 1) * 100
+            matched_any = True
+        elif tok == "thousand":
+            total += (current or 1) * 1000
+            current = 0
+            matched_any = True
+        else:
+            return None
+    val = total + current
+    return val if matched_any and val > 0 else None
+
 
 def _scale_decimal_str(raw: str, factor: int) -> str:
     if "." in raw:
@@ -294,16 +351,24 @@ def _scale_decimal_str(raw: str, factor: int) -> str:
 
 
 def normalize_spoken_money_idioms(text: str) -> str:
-    """Convert U.S. & Vietnamese-American spoken money slang to canonical numeric form (M10)."""
+    """Convert U.S. & bilingual spoken money slang/word-numbers & NFKC digits to canonical form (M10)."""
     if not text:
         return ""
-    out = text
+    out = unicodedata.normalize("NFKC", text)
     for pattern, repl in _SPOKEN_MONEY_PATTERNS:
         out = pattern.sub(repl, out)
     out = _VI_TRIEU_RUOI_RE.sub(lambda m: str(int(m.group(1)) * 1_000_000 + 500_000), out)
     out = _VI_TRIEU_RE.sub(lambda m: _scale_decimal_str(m.group(1), 1_000_000), out)
     out = _VI_NGHIN_RE.sub(lambda m: _scale_decimal_str(m.group(1), 1_000), out)
     out = _K_MULTIPLIER_RE.sub(lambda m: _scale_decimal_str(m.group(1), 1_000), out)
+    for pattern, repl in _EXTRA_BILINGUAL_WORDS:
+        out = pattern.sub(repl, out)
+
+    def _repl_en_words(m: re.Match[str]) -> str:
+        val = _words_to_int_en(m.group(1))
+        return str(val) if val is not None else m.group(0)
+
+    out = _EN_WORD_NUM_RE.sub(_repl_en_words, out)
     return out
 
 
