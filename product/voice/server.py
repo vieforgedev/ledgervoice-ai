@@ -20,7 +20,7 @@ import contextlib
 import json
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,7 +33,11 @@ from pydantic import BaseModel, Field
 
 from product.core.call_session import CallLedgerStore
 from product.core.twilio_security import validate_webhook_payload_size, verify_twilio_signature
-from product.core.us_audit_rules import SUPPORTED_VOICE_LANGUAGES
+from product.core.us_audit_rules import (
+    SUPPORTED_VOICE_LANGUAGES,
+    detect_bec_bank_change,
+    parse_spoken_entry_deterministic,
+)
 from product.core.voice_policy import (
     DEFAULT_MAX_TTS_CHARS,
     DEFAULT_VOICE_TIMEOUT_S,
@@ -308,12 +312,16 @@ async def _process_prompt_async(
     runtime: ServerRuntime,
     session: ConversationRelaySession,
     message: Mapping[str, Any],
+    *,
+    on_stream_ack: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run one prompt turn using LowLatencyVoiceExtractor + deterministic zero-trust audit."""
     started = time.monotonic()
     transcript = str(message.get("voicePrompt", "")).strip()
     incoming_lang = str(message.get("lang", "")).strip()
-    if incoming_lang in {"es", "es-US", "es-MX"} and session.active_lang != "vi-VN":
+    if incoming_lang in {"vi", "vi-VN"}:
+        session.active_lang = "vi-VN"
+    elif incoming_lang in {"es", "es-US", "es-MX"} and session.active_lang != "vi-VN":
         session.active_lang = "es-US"
 
     if not transcript:
@@ -321,7 +329,7 @@ async def _process_prompt_async(
 
     low = transcript.lower().strip(" .!?")
 
-    # Fast-path deterministic intents: language switch, prompt-injection shield, voice confirm/cancel
+    # Fast-path deterministic intents: language switch, prompt-injection shield, BEC hold shield, voice confirm/cancel
     is_lang_switch = (
         any(k in low for k in ("tiếng việt", "vietnamese", "nói tiếng việt"))
         or any(k in low for k in ("español", "spanish", "en español"))
@@ -329,6 +337,7 @@ async def _process_prompt_async(
         or "back to english" in low
     )
     is_injection = detect_voice_prompt_injection(transcript) is not None
+    is_bec = (not is_injection) and detect_bec_bank_change(transcript)
     is_pending_action = session.pending_entry is not None and (
         low in _CONFIRM_WORDS
         or any(low.startswith(w + " ") for w in _CONFIRM_WORDS)
@@ -336,9 +345,39 @@ async def _process_prompt_async(
         or any(low.startswith(w + " ") for w in _CANCEL_WORDS)
     )
 
-    if is_lang_switch or is_injection or is_pending_action:
+    if is_lang_switch or is_injection or is_bec or is_pending_action:
         session.last_commit_result = None
-        frames = session.handle_message(message)
+        bec_verdict_dict: dict[str, Any] | None = None
+        bec_entry_dict: dict[str, Any] | None = None
+        if is_bec:
+            session.active_generation_id += 1
+            session.turn_counter += 1
+            bec_turn_id = str(message.get("turnId", "")).strip() or f"turn-{session.turn_counter:04d}"
+            session.transcript_log.append(
+                {"event": "prompt", "turn_id": bec_turn_id, "lang": session.active_lang, "text": transcript}
+            )
+            session.record_user_turn(transcript)
+            parsed_bec = parse_spoken_entry_deterministic(
+                transcript,
+                call_sid=session.call_sid or "CA_SIMULATED_001",
+                turn_id=bec_turn_id,
+                default_merchant=session.default_merchant,
+                has_w9_on_file=session.has_w9_on_file,
+            )
+            if parsed_bec is not None:
+                entry_bec, ctx_bec = parsed_bec
+                verdict_bec, frames = session.audit_and_stage_entry(entry_bec, ctx_bec)
+                bec_verdict_dict = verdict_bec.to_dict()
+                bec_entry_dict = entry_bec.to_dict()
+            else:
+                frames = session.handle_message(message)
+                bec_verdict_dict = {
+                    "verdict": "REJECT_FRAUD",
+                    "risk_score": 65,
+                    "findings": [{"code": "BEC_BANK_CHANGE_SIGNAL", "severity": "CRITICAL"}],
+                }
+        else:
+            frames = session.handle_message(message)
         latency_ms = round((time.monotonic() - started) * 1000.0, 2)
         sms_dict: dict[str, Any] | None = None
         if session.last_commit_result is not None:
@@ -348,14 +387,23 @@ async def _process_prompt_async(
                 session.last_commit_result,
                 via="voice_prompt",
             )
+        source_label = (
+            "blocked_injection"
+            if is_injection
+            else ("blocked_bec_fraud" if is_bec else "deterministic_intent")
+        )
         meta: dict[str, Any] = {
-            "source": "blocked_injection" if is_injection else "deterministic_intent",
+            "source": source_label,
             "latency_ms": latency_ms,
             "active_lang": session.active_lang,
             "sms_receipt": sms_dict,
         }
+        if bec_verdict_dict is not None:
+            meta["verdict"] = bec_verdict_dict
+        if bec_entry_dict is not None:
+            meta["entry"] = bec_entry_dict
         await runtime.hub.publish(
-            "voice_turn",
+            "fraud_blocked" if (is_injection or is_bec) else "voice_turn",
             {
                 "call_sid": session.call_sid,
                 "lang": session.active_lang,
@@ -363,7 +411,9 @@ async def _process_prompt_async(
                 "reply": "".join(str(f.get("token", "")) for f in frames if f.get("type") == "text"),
                 "source": meta["source"],
                 "latency_ms": latency_ms,
-                "blocked": is_injection,
+                "blocked": is_injection or is_bec,
+                "verdict": bec_verdict_dict,
+                "entry": bec_entry_dict,
                 "snapshot": session.snapshot(),
             },
         )
@@ -376,6 +426,15 @@ async def _process_prompt_async(
     session.transcript_log.append(
         {"event": "prompt", "turn_id": turn_id, "lang": session.active_lang, "text": transcript}
     )
+
+    # Emit immediate low-latency ConversationRelay streaming acknowledgment before remote LLM RTT
+    if on_stream_ack is not None and runtime.extractor.config.is_remote_enabled:
+        ack_token = {
+            "en-US": "Checking. ",
+            "es-US": "Verificando. ",
+            "vi-VN": "Đang kiểm tra. ",
+        }.get(session.active_lang, "Checking. ")
+        await on_stream_ack({"type": "text", "token": ack_token, "last": False})
 
     history_before = tuple(session.conversation_history)
     session.record_user_turn(transcript)
@@ -755,7 +814,15 @@ def create_app(
 
         async def _run_prompt_and_stream(sess: ConversationRelaySession, msg: Mapping[str, Any]) -> None:
             try:
-                frames, _ = await _process_prompt_async(runtime, sess, msg)
+                async def _emit_ack(ack_frame: dict[str, Any]) -> None:
+                    await websocket.send_json(ack_frame)
+
+                frames, _ = await _process_prompt_async(
+                    runtime,
+                    sess,
+                    msg,
+                    on_stream_ack=_emit_ack,
+                )
                 for frame in frames:
                     await websocket.send_json(frame)
             except asyncio.CancelledError:

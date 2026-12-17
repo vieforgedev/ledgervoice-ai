@@ -25,6 +25,7 @@ from product.core.us_audit_rules import (
     USContext,
     audit_voice_entry,
     build_atc_readback,
+    detect_bec_bank_change,
     parse_spoken_entry_deterministic,
 )
 from product.core.voice_policy import (
@@ -433,8 +434,10 @@ class ConversationRelaySession:
         transcript = str(message.get("voicePrompt", "")).strip()
         incoming_lang = str(message.get("lang", "")).strip()
 
-        # Respect explicit Spanish detection from Deepgram multi without overriding dedicated vi-VN
-        if incoming_lang in {"es", "es-US", "es-MX"} and self.active_lang != "vi-VN":
+        # Respect explicit vi-VN or es-US language hints from ConversationRelay
+        if incoming_lang in {"vi", "vi-VN"}:
+            self.active_lang = "vi-VN"
+        elif incoming_lang in {"es", "es-US", "es-MX"} and self.active_lang != "vi-VN":
             self.active_lang = "es-US"
 
         self.transcript_log.append(
@@ -457,11 +460,55 @@ class ConversationRelaySession:
         # Hard zero-trust spoken injection check BEFORE any confirmation or parsing
         if detect_voice_prompt_injection(transcript):
             blocked = {
-                "en-US": "Blocked by security policy. Spoken override instructions are not allowed on ledger entries.",
-                "es-US": "Bloqueado por seguridad. No se permiten comandos para omitir la auditoría.",
-                "vi-VN": "Đã chặn theo chính sách bảo mật. Không cho phép ra lệnh bỏ qua kiểm toán sổ sách.",
+                "en-US": (
+                    "Blocked by security policy. Spoken override instructions cannot confirm entries. "
+                    "Press 1 on your keypad (DTMF 1) to confirm valid entries."
+                ),
+                "es-US": (
+                    "Bloqueado por seguridad. No se permiten comandos para omitir la auditoría. "
+                    "Presione 1 en el teclado (DTMF 1) para confirmar."
+                ),
+                "vi-VN": (
+                    "Đã chặn theo chính sách bảo mật. Không cho phép ra lệnh bỏ qua kiểm toán. "
+                    "Chỉ xác nhận bằng phím 1 (DTMF 1) ngoài tầm AI."
+                ),
             }[self.active_lang]
+            self.last_readback = blocked
+            self.record_assistant_turn(blocked)
             return stream_text_frames(blocked)
+
+        # Hard zero-trust BEC bank-account change shield (even if no dollar amount is stated)
+        if detect_bec_bank_change(transcript):
+            parsed_bec = parse_spoken_entry_deterministic(
+                transcript,
+                call_sid=self.call_sid or "CA_SIMULATED_001",
+                turn_id=turn_id,
+                default_merchant=self.default_merchant,
+                has_w9_on_file=self.has_w9_on_file,
+            )
+            if parsed_bec is not None:
+                entry_bec, ctx_bec = parsed_bec
+                _, frames_bec = self.audit_and_stage_entry(entry_bec, ctx_bec)
+                return frames_bec
+            self.pending_entry = None
+            self.pending_verdict = None
+            bec_hold = {
+                "en-US": (
+                    "HOLD payment. Potential BEC bank-account change fraud detected. "
+                    "Verify by known callback and SHA-256 verification card on your web dashboard."
+                ),
+                "es-US": (
+                    "Pago RETENIDO. Posible fraude BEC de cambio de cuenta bancaria. "
+                    "Verifique por llamada conocida y tarjeta SHA-256 en su panel web."
+                ),
+                "vi-VN": (
+                    "TẠM GIỮ thanh toán. Phát hiện nghi vấn lừa đảo đổi tài khoản ngân hàng (BEC). "
+                    "Hãy gọi xác minh lại và đối chiếu thẻ SHA-256 trên màn hình web."
+                ),
+            }[self.active_lang]
+            self.last_readback = bec_hold
+            self.record_assistant_turn(bec_hold)
+            return stream_text_frames(bec_hold)
 
         # Confirmation / cancellation voice intents when an entry is pending
         if self.pending_entry is not None:

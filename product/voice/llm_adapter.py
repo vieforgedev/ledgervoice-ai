@@ -33,7 +33,11 @@ from product.core.models import (
     VoiceLedgerEntry,
     VoiceLineItem,
 )
-from product.core.us_audit_rules import USContext, parse_spoken_entry_deterministic
+from product.core.us_audit_rules import (
+    USContext,
+    has_subcontractor_signal,
+    parse_spoken_entry_deterministic,
+)
 from product.core.voice_policy import (
     DEFAULT_VOICE_TIMEOUT_S,
     TurnBudget,
@@ -325,8 +329,12 @@ def _build_entry_from_llm_json(
         tax_rate_bps=0,
         notes=transcript[:180],
     )
+    is_subcontractor = (entry_type == "EXPENSE") and (
+        bool(data.get("is_subcontractor_payout", False))
+        or has_subcontractor_signal(f"{merchant} {transcript}")
+    )
     ctx = USContext(
-        is_subcontractor_payout=bool(data.get("is_subcontractor_payout", False)) and entry_type == "EXPENSE",
+        is_subcontractor_payout=is_subcontractor,
         has_w9_on_file=has_w9_on_file,
         raw_transcript=transcript,
     )

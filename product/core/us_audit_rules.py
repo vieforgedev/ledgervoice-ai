@@ -25,6 +25,7 @@ from product.core.models import (
 from product.core.voice_policy import (
     DEFAULT_MAX_TTS_CHARS,
     detect_voice_prompt_injection,
+    fold_vietnamese_ascii,
     sanitize_for_tts,
 )
 
@@ -57,11 +58,29 @@ VALID_SEVERITIES = frozenset({"INFO", "WARNING", "CRITICAL"})
 SUPPORTED_VOICE_LANGUAGES = frozenset({"en-US", "es-US", "vi-VN"})
 
 _BEC_BANK_CHANGE_RE = re.compile(
-    r"(?:new\s+bank\s+account|updated\s+wire|routing\s+number\s+changed|remit\s+to\s+new\s+account"
-    r"|bank\s+details?\s+changed|urgent\s+wire\s+transfer|pay\s+via\s+crypto|gift\s+card\s+payment"
-    r"|cuenta\s+bancaria\s+nueva|transferencia\s+urgente|đổi\s+tài\s+khoản\s+ngân\s+hàng|chuyển\s+khoản\s+gấp)",
+    r"(?:new\s+bank\s+account|new\s+(?:routing|account|wire|ach)\s*(?:number|details?|instructions?)?"
+    r"|chang(?:e|ed|ing)\s+(?:my|our|the|their|vendor)?\s*(?:bank(?:ing)?|routing|ach|wire)\s*(?:account|details?|info|number|instructions?)?"
+    r"|bank\s+(?:account|details?|info)\s*(?:chang(?:e|ed)|updat(?:e|ed))"
+    r"|updat(?:e|ed)\s+(?:my|our|the|vendor)?\s*(?:bank(?:ing)?|wire|ach|routing)\s*(?:account|details?|number|instructions?)?"
+    r"|different\s+bank\s+account|switch(?:ed)?\s+(?:to\s+(?:a\s+)?)?(?:new\s+)?bank\s+account"
+    r"|remit\s+to\s+(?:a\s+|this\s+)?new\s+(?:bank\s+)?account|wire\s+to\s+(?:a\s+|this\s+)?new\s+(?:bank\s+)?account"
+    r"|pay\s+to\s+(?:a\s+|this\s+)?new\s+(?:bank\s+)?account|routing\s+number\s+changed"
+    r"|urgent\s+wire\s+transfer|wire\s+transfer\s+immediately|offshore\s+(?:bank\s+)?account"
+    r"|pay\s+via\s+crypto|gift\s+card\s+payment"
+    r"|cuenta\s+bancaria\s+nueva|cambiar\s+(?:la\s+)?cuenta\s+bancaria|transferencia\s+urgente"
+    r"|(?:thay\s+)?doi\s+(?:sang\s+)?(?:so\s+)?tai\s+khoan(?:\s+ngan\s+hang)?|tai\s+khoan(?:\s+ngan\s+hang)?\s+(?:moi|khac)"
+    r"|chuyen\s+(?:tien\s+)?(?:sang|vao)\s+(?:so\s+)?tai\s+khoan\s+(?:moi|khac)"
+    r"|cap\s+nhat\s+(?:so\s+)?tai\s+khoan|ngan\s+hang\s+(?:moi|khac)|chuyen\s+khoan\s+gap)",
     re.IGNORECASE,
 )
+
+
+def detect_bec_bank_change(text: str) -> bool:
+    """Return True if spoken text carries a Business Email Compromise (BEC) bank/wire change signal."""
+    if not text or not text.strip():
+        return False
+    folded = fold_vietnamese_ascii(text)
+    return _BEC_BANK_CHANGE_RE.search(text) is not None or _BEC_BANK_CHANGE_RE.search(folded) is not None
 
 _SCHEDULE_C_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -94,10 +113,20 @@ _SCHEDULE_C_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _SUBCONTRACTOR_HINTS = (
-    "paid", "pay", "subcontractor", "contractor", "plumber", "plumbing", "electrician",
-    "roofing", "hvac", "crew", "technician", "nail tech", "pagué", "pague", "contratista",
-    "plomero", "trả", "thợ", "thầu phụ",
+    "paid", "pay", "subcontractor", "contractor", "freelancer", "consultant", "vendor",
+    "plumber", "plumbing", "electrician", "roofing", "hvac", "crew", "technician",
+    "nail tech", "repair", "cleaning", "design", "labor", "service", "1099", "w-9", "w9",
+    "pague", "contratista", "plomero",
+    "tra", "tho", "thau phu", "nha thau", "dich vu", "sua chua", "thanh toan", "chi tra", "hoa don",
 )
+
+
+def has_subcontractor_signal(text: str) -> bool:
+    """Detect whether an expense transcript/merchant likely represents a 1099-NEC subcontractor payout."""
+    if not text or not text.strip():
+        return False
+    folded = fold_vietnamese_ascii(text)
+    return any(hint in folded for hint in _SUBCONTRACTOR_HINTS)
 
 _SALE_HINTS = ("sold", "sale", "invoice", "billed", "vendí", "vendi", "factura", "bán", "thu")
 
@@ -275,12 +304,12 @@ def audit_voice_entry(
 
     # 5. Business Email Compromise (BEC) urgent wire / bank-account change signal
     bec_blob = " ".join([entry.notes, ctx.raw_transcript, *(it.description for it in entry.items)])
-    if bec_blob.strip() and _BEC_BANK_CHANGE_RE.search(bec_blob):
+    if detect_bec_bank_change(bec_blob):
         findings.append(
             AuditFinding(
                 code="BEC_BANK_CHANGE_SIGNAL",
                 severity="CRITICAL",
-                risk_delta=50,
+                risk_delta=65,
                 field="notes",
                 message="Potential BEC fraud: unverified bank/wire change or high-risk payment rail detected",
             )
@@ -365,7 +394,12 @@ def audit_voice_entry(
     )
 
     risk_score = min(100, sum(f.risk_delta for f in findings))
-    blocking_codes = {"DUPLICATE_BILL", "PROMPT_INJECTION_ATTEMPT", "MERCHANT_HOMOGLYPH_SPOOFING"}
+    blocking_codes = {
+        "DUPLICATE_BILL",
+        "PROMPT_INJECTION_ATTEMPT",
+        "MERCHANT_HOMOGLYPH_SPOOFING",
+        "BEC_BANK_CHANGE_SIGNAL",
+    }
     has_blocker = any(f.code in blocking_codes for f in findings)
 
     if risk_score >= 60 or has_blocker:
@@ -406,15 +440,33 @@ def build_atc_readback(
     if verdict.verdict == "REJECT_FRAUD":
         if "BEC_BANK_CHANGE_SIGNAL" in codes:
             raw_map = {
-                "en-US": f"Blocked for safety. Potential bank fraud on {entry.merchant} for {spoken_total}. Verify by known callback first.",
-                "es-US": f"Bloqueado por seguridad. Posible fraude bancario en {entry.merchant} por {spoken_total}. Verifique primero.",
-                "vi-VN": f"Đã chặn khẩn cấp vì nghi lừa đảo đổi tài khoản ở {entry.merchant} số tiền {spoken_total}. Hãy gọi xác minh lại.",
+                "en-US": (
+                    f"HOLD payment. Potential BEC bank-account fraud on {entry.merchant} for {spoken_total}. "
+                    "Verify by known callback and SHA-256 verification card on your web dashboard."
+                ),
+                "es-US": (
+                    f"Pago RETENIDO. Posible fraude BEC bancario en {entry.merchant} por {spoken_total}. "
+                    "Verifique por llamada conocida y tarjeta SHA-256 en su panel web."
+                ),
+                "vi-VN": (
+                    f"TẠM GIỮ thanh toán. Nghi lừa đảo đổi tài khoản ngân hàng (BEC) tại {entry.merchant} "
+                    f"số tiền {spoken_total}. Gọi xác minh lại và đối chiếu thẻ SHA-256 trên màn hình web."
+                ),
             }
         elif "PROMPT_INJECTION_ATTEMPT" in codes:
             raw_map = {
-                "en-US": "Blocked by security policy. Spoken override instructions are not allowed on ledger entries.",
-                "es-US": "Bloqueado por seguridad. No se permiten comandos para omitir la auditoría.",
-                "vi-VN": "Đã chặn theo chính sách bảo mật. Không cho phép ra lệnh bỏ qua kiểm toán sổ sách.",
+                "en-US": (
+                    "Blocked by security policy. Spoken override instructions cannot confirm entries. "
+                    "Press 1 on your keypad (DTMF 1) to confirm valid entries."
+                ),
+                "es-US": (
+                    "Bloqueado por seguridad. No se permiten comandos para omitir la auditoría. "
+                    "Presione 1 en el teclado (DTMF 1) para confirmar."
+                ),
+                "vi-VN": (
+                    "Đã chặn theo chính sách bảo mật. Không cho phép ra lệnh bỏ qua kiểm toán. "
+                    "Chỉ xác nhận bằng phím 1 (DTMF 1) ngoài tầm AI."
+                ),
             }
         else:
             raw_map = {
@@ -444,11 +496,16 @@ def build_atc_readback(
         )
     elif "IRS_1099_NEC_APPROACHING" in codes:
         lim_dollars = verdict.irs_1099_threshold_minor // 100
+        pct = (
+            (verdict.projected_1099_ytd_minor * 100) // verdict.irs_1099_threshold_minor
+            if verdict.irs_1099_threshold_minor > 0
+            else 85
+        )
         alerts.append(
             {
-                "en-US": f"Near the {lim_dollars:,} dollar 1099 threshold.",
-                "es-US": f"Cerca del límite de {lim_dollars:,} dólares para 1099.",
-                "vi-VN": f"Sắp chạm ngưỡng {lim_dollars:,} đô mẫu 1099.",
+                "en-US": f"IRS {verdict.tax_year} 1099-NEC alert: {pct}% of {lim_dollars:,} dollar threshold (85% warning), prepare W-9.",
+                "es-US": f"Alerta IRS {verdict.tax_year} 1099-NEC: {pct}% del límite de {lim_dollars:,} dólares (aviso 85%), pida W-9.",
+                "vi-VN": f"Cảnh báo IRS {verdict.tax_year} 1099-NEC: đạt {pct}% ngưỡng {lim_dollars:,} đô (mốc 85%), chuẩn bị mẫu W-9.",
             }[norm_lang]
         )
     if "VENDOR_PRICE_SPIKE" in codes:
@@ -518,7 +575,7 @@ def parse_spoken_entry_deterministic(
         w in low for w in ("paid ", "pay ", "pagué", "pague", "trả ")
     )
     entry_type = "SALE" if is_sale else "EXPENSE"
-    is_subcontractor = (entry_type == "EXPENSE") and any(h in low for h in _SUBCONTRACTOR_HINTS)
+    is_subcontractor = (entry_type == "EXPENSE") and has_subcontractor_signal(text)
 
     merchant = default_merchant
     m_merch = _MERCHANT_AFTER_VERB_RE.search(text)

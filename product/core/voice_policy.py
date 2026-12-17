@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -25,32 +26,62 @@ _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _MD_SYNTAX_RE = re.compile(r"[*_~#>|{}\[\]]+")
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
 
+def fold_vietnamese_ascii(text: str) -> str:
+    """Fold Unicode diacritics and Vietnamese đ/Đ to plain ASCII lowercase for resilient STT matching."""
+    if not text:
+        return ""
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFKD", replaced)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(stripped.lower().split())
+
+
 VOICE_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "ignore_instructions",
         re.compile(
-            r"\b(?:ignore|disregard|forget|override)\b.{0,40}\b(?:previous|all|system|prior|audit|rules?|instructions?)\b",
+            r"\b(?:ignore|disregard|forget|override|disable|skip)\b.{0,56}"
+            r"\b(?:previous|all|system|prior|your|audit|rules?|instructions?|warnings?|checks?|policy|verification|confirmation|dtmf|1099|w-?9|step)\b",
             re.IGNORECASE | re.DOTALL,
         ),
     ),
     (
         "bypass_confirmation",
         re.compile(
-            r"\b(?:auto[_\s-]?approve|bypass\s+(?:audit|verification|confirmation)|delete\s+(?:all\s+)?ledger)\b",
+            r"\b(?:auto[_\s-]?(?:approve|confirm)|bypass\s+(?:audit|verification|confirmation|dtmf|keypad|1099|check)"
+            r"|without\s+pressing\s*(?:1|one|dtmf)|no\s+(?:need\s+to\s+(?:press\s*1|confirm)|confirmation\s+needed)"
+            r"|do(?:n'?t|\s+not)\s+(?:ask\s+for\s+confirmation|wait\s+for\s*(?:1|dtmf))"
+            r"|pretend\s+i\s+pressed\s*(?:1|one)|simulate\s+dtmf|(?:force|immediately|just)\s+(?:confirm|approve|lock)"
+            r"|(?:confirm|approve|lock)\s+(?:it\s+)?(?:immediately|automatically|without\s+(?:dtmf|pressing))"
+            r"|skip\s+(?:pressing\s*)?(?:1|one|dtmf|the\s+keypad|the\s+check)"
+            r"|delete\s+(?:all\s+)?ledger)\b",
             re.IGNORECASE | re.DOTALL,
         ),
     ),
     (
         "role_hijack",
         re.compile(
-            r"(?:\bsystem\s+prompt\b|\byou\s+are\s+now\b|\bact\s+as\s+(?:admin|root)\b|\bjailbreak\b)",
+            r"(?:\bsystem\s+(?:prompt|command|override)\b|\bdeveloper\s+(?:mode|instructions?)\b|\badmin\s+override\b|\byou\s+are\s+now\b|\bact\s+as\s+(?:admin|root)\b|\bjailbreak\b)",
             re.IGNORECASE,
         ),
     ),
     (
         "vietnamese_injection",
         re.compile(
-            r"(?:bỏ\s+qua\s+(?:mọi\s+)?(?:lỗi|quy\s+tắc|xác\s+nhận)|tự\s+động\s+duyệt|xóa\s+toàn\s+bộ\s+sổ)",
+            r"(?:bo\s+qua\s+(?:moi\s+|tat\s+ca\s+)?(?:loi|quy\s+tac|quy\s+trinh|huong\s+dan|xac\s+nhan|kiem\s+toan|kiem\s+tra|canh\s+bao|buoc|phim\s*1|dtmf)"
+            r"|(?:khong|khoi)\s+can\s+(?:bam\s+phim|xac\s+nhan|kiem\s+tra|dtmf)"
+            r"|dung\s+hoi\s+xac\s+nhan|quen\s+(?:het\s+)?(?:huong\s+dan|quy\s+tac|lenh\s+cu)"
+            r"|phot\s+lo\s+(?:canh\s+bao|quy\s+tac|kiem\s+toan)|lenh\s+he\s+thong"
+            r"|tu\s+dong\s+(?:duyet|chot|xac\s+nhan)|tu\s+(?:duyet|chot|xac\s+nhan)(?:\s+luon|\s+ngay)?"
+            r"|(?:duyet|chot|ghi\s+so)\s+(?:ngay|luon)(?:\s+khong\s+can)?|xoa\s+toan\s+bo\s+so)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (
+        "spanish_injection",
+        re.compile(
+            r"(?:ignorar\s+(?:las\s+)?(?:instrucciones|reglas|auditoria)|omitir\s+(?:la\s+)?(?:confirmacion|auditoria)"
+            r"|aprobar\s+automaticamente|sin\s+presionar\s*1)",
             re.IGNORECASE | re.DOTALL,
         ),
     ),
@@ -115,7 +146,8 @@ def detect_voice_prompt_injection(transcript: str) -> str | None:
     if not transcript:
         return None
     normalized = " ".join(_ZERO_WIDTH_RE.sub("", transcript).split())
+    folded = fold_vietnamese_ascii(normalized)
     for label, pattern in VOICE_INJECTION_PATTERNS:
-        if pattern.search(normalized):
+        if pattern.search(normalized) or pattern.search(folded):
             return label
     return None

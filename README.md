@@ -2,8 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-> **Live Demo Hotline (Twilio Pay-As-You-Go · U.S. Toll-Free `+1`):** `TBD — insert verified +1-888/877 number before judging`  
-> **Live Web Companion Card:** Open `https://your-service.onrender.com` (or append `?call_sid=<CallSid>` / 6-character session code to pin a live call and receive instant SHA-256 verification cards without A2P 10DLC SMS delays).
+> **Live Demo Hotline (Twilio Pay-As-You-Go · U.S. Toll-Free `+1`):** **`+1 (877) 813-1440`** (`Voice enabled`, `POST https://ledgervoice-ai.onrender.com/twiml`)  
+> **Live Web Companion Card:** Open **`https://ledgervoice-ai.onrender.com`** (or append `?call_sid=<CallSid>` / 6-character session code to pin a live call and receive instant SHA-256 verification cards without A2P 10DLC SMS delays).
 
 **Built for Twilio Voice AI Hackathon (Track 1: The Voice AI Agent).**
 
@@ -11,7 +11,7 @@ LedgerVoice AI is an owner-facing, real-time phone bookkeeping, invoice fraud-au
 
 ## Repository Layout (Strict `factory/` vs. `product/` Separation)
 - `product/core/`: **100% Python stdlib** financial, security, SQLite WAL idempotency, SHA-256 hash chain, and multi-year IRS `1099-NEC` / BEC fraud rules (zero external runtime dependencies).
-- `product/voice/`: Twilio ConversationRelay protocol state machine (`relay_protocol.py`), zero-trust low-latency LLM extraction adapter (`llm_adapter.py`: **Gemini 2.5 Flash** with `thinking_budget=0` primary -> automatic failover to **Groq Llama 3.3 70B** on timeout `> 1.5s` or HTTP `429/5xx` -> deterministic offline parser), Twilio REST SMS receipt client (`sms_receipt.py`), and FastAPI WebSocket server (`server.py`).
+- `product/voice/`: Twilio ConversationRelay protocol state machine (`relay_protocol.py`), zero-trust low-latency LLM extraction adapter (`llm_adapter.py`: **Gemini 3.1 Flash Lite** with `thinking_budget=0` primary -> automatic failover to **Groq Qwen3.8 27B** on timeout `> 1.5s` or HTTP `429/5xx` -> deterministic offline parser), Twilio REST SMS receipt client (`sms_receipt.py`), and FastAPI WebSocket server (`server.py`).
 - `web/`: Live OLED Dark Web Companion Card & interactive trilingual browser call simulator (zero inline scripts/styles, strict CSP, DOM built with `textContent`, responsive `390px` mobile & `1440px` desktop).
 - `factory/` & `factory_kit/`: 2-Tier Software Factory control artifacts (`SPEC_1_PAGE.md`, `feature_list.json` v2.0, `PROOF_30S_LATEST.md`) and MIT-clean 6-block gate kit.
 - `render.yaml` & `requirements.txt`: Render HTTPS deployment blueprint (`free` plan for development; switch to `starter` during the judging window, with **no Persistent Disk** so zero-downtime deploy & auto-rollback stay active via `/health`).
