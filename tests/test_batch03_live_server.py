@@ -99,7 +99,7 @@ def test_llm_config_from_env_provider_resolution() -> None:
 
     gemini = LLMConfig.from_env({"LLM_PROVIDER": "auto", "GEMINI_API_KEY": "test-gemini-val"})
     assert gemini.provider == "gemini"
-    assert gemini.base_url == GEMINI_OPENAI_CHAT_URL
+    assert ":generateContent" in gemini.base_url
     assert gemini.is_remote_enabled is True
 
     forced_det = LLMConfig.from_env({"LLM_PROVIDER": "deterministic", "GROQ_API_KEY": "ignored"})
@@ -776,7 +776,7 @@ def test_up123_gemini_primary_thinking_budget_and_groq_failover() -> None:
     assert cfg.fallback.provider == "groq"
     assert cfg.fallback.model == GROQ_DEFAULT_MODEL
 
-    # Verify Gemini wire payload carries thinking_budget=0 and bounded history
+    # Verify Gemini native REST payload carries thinkingBudget=0 and bounded history
     captured_payloads: list[dict[str, Any]] = []
 
     async def gem_ok(request: httpx.Request) -> httpx.Response:
@@ -784,19 +784,23 @@ def test_up123_gemini_primary_thinking_budget_and_groq_failover() -> None:
         return httpx.Response(
             status_code=200,
             json={
-                "choices": [
+                "candidates": [
                     {
-                        "message": {
-                            "content": json.dumps(
+                        "content": {
+                            "parts": [
                                 {
-                                    "is_bookkeeping_entry": True,
-                                    "merchant": "Minh Nail Tech",
-                                    "entry_type": "EXPENSE",
-                                    "currency": "USD",
-                                    "is_subcontractor_payout": True,
-                                    "claimed_total_minor": 35_000,
+                                    "text": json.dumps(
+                                        {
+                                            "is_bookkeeping_entry": True,
+                                            "merchant": "Minh Nail Tech",
+                                            "entry_type": "EXPENSE",
+                                            "currency": "USD",
+                                            "is_subcontractor_payout": True,
+                                            "claimed_total_minor": 35_000,
+                                        }
+                                    )
                                 }
-                            )
+                            ]
                         }
                     }
                 ]
@@ -810,9 +814,9 @@ def test_up123_gemini_primary_thinking_budget_and_groq_failover() -> None:
     )
     assert res_ok.source == "llm:gemini"
     assert res_ok.failover_used is False
-    assert captured_payloads[0]["google"] == {"thinking_config": {"thinking_budget": 0, "include_thoughts": False}}
-    # 1 system + max 6 history + 1 current user = 8 messages
-    assert len(captured_payloads[0]["messages"]) == 8
+    assert captured_payloads[0]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+    # max 6 history + 1 current user = 7 contents
+    assert len(captured_payloads[0]["contents"]) == 7
 
     # Timeout / 429 / 503 on Gemini MUST automatically fail over to Groq
     groq_ok = _make_mock_llm_transport(

@@ -40,12 +40,13 @@ from product.core.voice_policy import (
     detect_voice_prompt_injection,
 )
 
+GEMINI_NATIVE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_OPENAI_CHAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
+GEMINI_DEFAULT_MODEL = "gemini-3.1-flash-lite"
 GEMINI_DEFAULT_THINKING_BUDGET = 0
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
+GROQ_DEFAULT_MODEL = "qwen/qwen3.8-27b"
 
 DEFAULT_PRIMARY_FAILOVER_TIMEOUT_S = 1.5
 MAX_HISTORY_TURNS = 6
@@ -147,11 +148,13 @@ class LLMConfig:
         if raw_provider == "gemini" or (raw_provider == "auto" and gemini_key):
             key = gemini_key or custom_key
             if key:
+                gem_model = custom_model or GEMINI_DEFAULT_MODEL
+                gem_url = custom_url or f"{GEMINI_NATIVE_BASE_URL}/{gem_model}:generateContent"
                 return cls(
                     provider="gemini",
-                    base_url=custom_url or GEMINI_OPENAI_CHAT_URL,
+                    base_url=gem_url,
                     api_key=key,
-                    model=custom_model or GEMINI_DEFAULT_MODEL,
+                    model=gem_model,
                     timeout_s=timeout_s,
                     primary_timeout_s=primary_timeout_s,
                     thinking_budget=thinking_budget,
@@ -483,6 +486,17 @@ class LowLatencyVoiceExtractor:
         history: Sequence[Mapping[str, str]] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> dict[str, Any] | None:
+        is_gemini_native = target_cfg.provider == "gemini" and ":generateContent" in target_cfg.base_url
+        if is_gemini_native:
+            return await self._call_gemini_native(
+                target_cfg,
+                transcript,
+                active_lang=active_lang,
+                timeout_s=timeout_s,
+                history=history,
+                transport=transport,
+            )
+
         messages: list[dict[str, str]] = [{"role": "system", "content": _EXTRACTION_SYSTEM_PROMPT}]
         if history:
             for turn in list(history)[-MAX_HISTORY_TURNS:]:
@@ -504,13 +518,6 @@ class LowLatencyVoiceExtractor:
             "response_format": {"type": "json_object"},
             "messages": messages,
         }
-        if target_cfg.provider == "gemini" and target_cfg.thinking_budget is not None:
-            payload["google"] = {
-                "thinking_config": {
-                    "thinking_budget": int(target_cfg.thinking_budget),
-                    "include_thoughts": False,
-                }
-            }
 
         headers = {
             "Authorization": f"Bearer {target_cfg.api_key}",
@@ -530,3 +537,66 @@ class LowLatencyVoiceExtractor:
         message = choices[0].get("message") if isinstance(choices[0], Mapping) else None
         content = str(message.get("content", "")) if isinstance(message, Mapping) else ""
         return _parse_json_object_from_content(content)
+
+    async def _call_gemini_native(
+        self,
+        target_cfg: LLMConfig,
+        transcript: str,
+        *,
+        active_lang: str,
+        timeout_s: float,
+        history: Sequence[Mapping[str, str]] | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> dict[str, Any] | None:
+        contents: list[dict[str, Any]] = []
+        if history:
+            for turn in list(history)[-MAX_HISTORY_TURNS:]:
+                role = str(turn.get("role", "")).strip()
+                content = str(turn.get("content", "")).strip()
+                if role in {"user", "assistant"} and content:
+                    contents.append(
+                        {
+                            "role": "model" if role == "assistant" else "user",
+                            "parts": [{"text": content[:260]}],
+                        }
+                    )
+        contents.append(
+            {
+                "role": "user",
+                "parts": [{"text": f"Language: {active_lang}\nSpoken utterance: {transcript}"}],
+            }
+        )
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.0,
+            "maxOutputTokens": 280,
+            "responseMimeType": "application/json",
+        }
+        if target_cfg.thinking_budget is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": int(target_cfg.thinking_budget)}
+
+        payload: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": _EXTRACTION_SYSTEM_PROMPT}]},
+            "contents": contents,
+            "generationConfig": gen_cfg,
+        }
+        headers = {
+            "x-goog-api-key": target_cfg.api_key,
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_s),
+            transport=transport,
+        ) as client:
+            resp = await client.post(target_cfg.base_url, headers=headers, json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+
+        candidates = body.get("candidates") if isinstance(body, Mapping) else None
+        if not isinstance(candidates, list) or not candidates:
+            return None
+        cand_content = candidates[0].get("content") if isinstance(candidates[0], Mapping) else None
+        parts = cand_content.get("parts") if isinstance(cand_content, Mapping) else None
+        if not isinstance(parts, list) or not parts:
+            return None
+        text = str(parts[0].get("text", "")) if isinstance(parts[0], Mapping) else ""
+        return _parse_json_object_from_content(text)
