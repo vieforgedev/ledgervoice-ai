@@ -1,0 +1,48 @@
+services:
+  - type: web
+    name: ledgervoice-ai
+    runtime: python
+    # Dev/test window: keep 'free' ($0).
+    # Judging month (2027-01-24 to 2027-02-24): switch to 'starter' ($7/mo) to prevent cold starts.
+    # NEVER attach a Persistent Disk (preserves zero-downtime deploy & auto-rollback via /health).
+    # NEVER rely on Free + external ping bots during live judging.
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn product.voice.server:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*" --ws-ping-interval 25 --ws-ping-timeout 20
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: LEDGERVOICE_DB_PATH
+        value: data/ledgervoice.db
+      - key: LEDGERVOICE_SEED_SYNTHETIC_DEMO
+        value: "1"
+      - key: LEDGERVOICE_SMS_ENABLED
+        value: "1"
+      - key: LLM_PROVIDER
+        value: auto
+      - key: GEMINI_THINKING_BUDGET
+        value: "0"
+      - key: LLM_PRIMARY_TIMEOUT_S
+        value: "1.5"
+      - key: LLM_TIMEOUT_S
+        value: "3.5"
+      - key: VI_TTS_PROVIDER
+        value: google
+      - key: VI_TTS_VOICE
+        value: vi-VN-Wavenet-A
+      - key: VOICE_MAX_RESPONSE_CHARS
+        value: "240"
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_PHONE_NUMBER
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false

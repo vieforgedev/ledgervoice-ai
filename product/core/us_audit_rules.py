@@ -1,0 +1,576 @@
+"""Zero-Trust U.S. 2026 Tax, BEC Fraud Auditor & Trilingual ATC Read-Back Engine.
+
+Pure Python stdlib (zero external runtime dependencies, zero floating-point money math):
+  - 2026 OBBBA IRS Form 1099-NEC $2,000 subcontractor threshold tracking (85% / 100% + W-9 alert)
+  - IRS Schedule C expense categorization
+  - Deterministic arithmetic verification, duplicate replay, price-spike (> +30%), BEC wire fraud
+  - Aviation-style ATC Read-Back generator in en-US, es-US, and vi-VN (<= 240 chars TTS-safe)
+  - Deterministic offline trilingual spoken parser for resilient demos & zero-key testing
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from statistics import median
+from typing import Any
+
+from product.core.models import (
+    VoiceLedgerEntry,
+    VoiceLineItem,
+    compute_tax_minor,
+    format_money_for_speech,
+    has_homoglyph_or_invisible_spoofing,
+)
+from product.core.voice_policy import (
+    DEFAULT_MAX_TTS_CHARS,
+    detect_voice_prompt_injection,
+    sanitize_for_tts,
+)
+
+# OBBBA federal Form 1099-NEC reporting thresholds in integer USD cents
+# (2026: $2,000.00; 2027+: inflation-adjusted & rounded to nearest $100 -> $2,100.00)
+threshold_by_tax_year: dict[int, int] = {
+    2026: 200_000,
+    2027: 210_000,
+}
+IRS_1099_NEC_2026_THRESHOLD_MINOR = threshold_by_tax_year[2026]
+IRS_1099_APPROACHING_PCT = 85
+IRS_TAXABLE_INCOME_REMINDER = (
+    "Note: All taxable income must still be reported to the IRS even when payments "
+    "fall below the Form 1099-NEC reporting threshold."
+)
+PRICE_SPIKE_THRESHOLD_BPS = 3000  # +30.00% above historical vendor median
+ESTIMATED_QUARTERLY_TAX_BPS = 2500  # 25.00% conservative safe-harbor reserve on 1099 sales
+
+
+def get_1099_nec_threshold_minor(tax_year: int = 2026) -> int:
+    """Return the federal Form 1099-NEC reporting threshold in integer USD cents."""
+    if tax_year in threshold_by_tax_year:
+        return threshold_by_tax_year[tax_year]
+    if tax_year > max(threshold_by_tax_year):
+        return threshold_by_tax_year[max(threshold_by_tax_year)]
+    return IRS_1099_NEC_2026_THRESHOLD_MINOR
+
+VALID_VERDICTS = frozenset({"AUTO_APPROVE", "FLAG_FOR_REVIEW", "REJECT_FRAUD"})
+VALID_SEVERITIES = frozenset({"INFO", "WARNING", "CRITICAL"})
+SUPPORTED_VOICE_LANGUAGES = frozenset({"en-US", "es-US", "vi-VN"})
+
+_BEC_BANK_CHANGE_RE = re.compile(
+    r"(?:new\s+bank\s+account|updated\s+wire|routing\s+number\s+changed|remit\s+to\s+new\s+account"
+    r"|bank\s+details?\s+changed|urgent\s+wire\s+transfer|pay\s+via\s+crypto|gift\s+card\s+payment"
+    r"|cuenta\s+bancaria\s+nueva|transferencia\s+urgente|đổi\s+tài\s+khoản\s+ngân\s+hàng|chuyển\s+khoản\s+gấp)",
+    re.IGNORECASE,
+)
+
+_SCHEDULE_C_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Contract Labor (Line 11)",
+        (
+            "plumbing", "electrician", "subcontractor", "contractor", "labor", "crew",
+            "hvac", "roofing", "nail tech", "technician", "plomero", "contratista",
+            "thợ", "nhân công", "thầu phụ",
+        ),
+    ),
+    (
+        "Car & Truck / Fuel (Line 9)",
+        ("fuel", "diesel", "gas", "mileage", "toll", "oil change", "tire", "gasolina", "xăng", "dầu"),
+    ),
+    (
+        "Supplies & Materials (Line 22)",
+        (
+            "supplies", "materials", "paint", "pipe", "lumber", "polish", "acrylic",
+            "gel", "milk", "coffee", "produce", "materiales", "vật tư", "sơn", "nguyên liệu",
+        ),
+    ),
+    (
+        "Repairs & Maintenance (Line 21)",
+        ("repair", "maintenance", "fix", "service", "reparación", "sửa chữa", "bảo trì"),
+    ),
+    (
+        "Meals 50% Deductible (Line 24b)",
+        ("lunch", "dinner", "meal", "restaurant", "comida", "tiếp khách"),
+    ),
+)
+
+_SUBCONTRACTOR_HINTS = (
+    "paid", "pay", "subcontractor", "contractor", "plumber", "plumbing", "electrician",
+    "roofing", "hvac", "crew", "technician", "nail tech", "pagué", "pague", "contratista",
+    "plomero", "trả", "thợ", "thầu phụ",
+)
+
+_SALE_HINTS = ("sold", "sale", "invoice", "billed", "vendí", "vendi", "factura", "bán", "thu")
+
+
+@dataclass(frozen=True, slots=True)
+class AuditFinding:
+    """Single deterministic audit or IRS compliance finding."""
+
+    code: str
+    severity: str
+    risk_delta: int
+    message: str
+    field: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.code.strip():
+            raise ValueError("code must be non-empty")
+        if self.severity not in VALID_SEVERITIES:
+            raise ValueError(f"Invalid severity: {self.severity}")
+        if isinstance(self.risk_delta, bool) or not isinstance(self.risk_delta, int) or self.risk_delta < 0:
+            raise ValueError("risk_delta must be a non-negative integer")
+        if not self.message.strip():
+            raise ValueError("message must be non-empty")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class USContext:
+    """External historical facts injected cleanly into the pure U.S. voice auditor."""
+
+    is_duplicate_bill: bool = False
+    prior_subcontractor_ytd_minor: int = 0
+    is_subcontractor_payout: bool = False
+    has_w9_on_file: bool = False
+    vendor_historical_totals_minor: tuple[int, ...] = ()
+    raw_transcript: str = ""
+    tax_year: int = 2026
+
+
+@dataclass(frozen=True, slots=True)
+class USAuditVerdict:
+    """Deterministic zero-trust audit output ready for Read-Back and SHA-256 storage."""
+
+    verdict: str
+    risk_score: int
+    computed_subtotal_minor: int
+    computed_tax_minor: int
+    computed_total_minor: int
+    schedule_c_category: str
+    projected_1099_ytd_minor: int
+    w9_required: bool
+    estimated_tax_reserve_minor: int
+    findings: tuple[AuditFinding, ...]
+    tax_year: int = 2026
+    irs_1099_threshold_minor: int = IRS_1099_NEC_2026_THRESHOLD_MINOR
+    tax_reporting_reminder: str = IRS_TAXABLE_INCOME_REMINDER
+
+    def __post_init__(self) -> None:
+        if self.verdict not in VALID_VERDICTS:
+            raise ValueError(f"Invalid verdict: {self.verdict}")
+        if not (0 <= self.risk_score <= 100):
+            raise ValueError("risk_score must be within 0..100")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "risk_score": self.risk_score,
+            "computed_subtotal_minor": self.computed_subtotal_minor,
+            "computed_tax_minor": self.computed_tax_minor,
+            "computed_total_minor": self.computed_total_minor,
+            "schedule_c_category": self.schedule_c_category,
+            "projected_1099_ytd_minor": self.projected_1099_ytd_minor,
+            "w9_required": self.w9_required,
+            "estimated_tax_reserve_minor": self.estimated_tax_reserve_minor,
+            "tax_year": self.tax_year,
+            "irs_1099_threshold_minor": self.irs_1099_threshold_minor,
+            "tax_reporting_reminder": self.tax_reporting_reminder,
+            "findings": [f.to_dict() for f in self.findings],
+        }
+
+
+def classify_schedule_c(text: str) -> str:
+    """Map an expense description/merchant to an IRS Schedule C line deterministically."""
+    low = text.strip().lower()
+    if not low:
+        return "General Business Expense (Line 27a)"
+    for category, keywords in _SCHEDULE_C_RULES:
+        if any(kw in low for kw in keywords):
+            return category
+    return "General Business Expense (Line 27a)"
+
+
+def audit_voice_entry(
+    entry: VoiceLedgerEntry,
+    context: USContext | None = None,
+) -> USAuditVerdict:
+    """Run all zero-trust integer math, BEC fraud, and 2026 IRS 1099-NEC checks."""
+    ctx = context or USContext()
+    findings: list[AuditFinding] = []
+
+    computed_subtotal = entry.computed_subtotal_minor
+    computed_tax = entry.computed_tax_minor
+    computed_total = entry.computed_total_minor
+
+    # 1. Exact line-item arithmetic check
+    for idx, item in enumerate(entry.items, start=1):
+        if item.has_line_math_mismatch:
+            findings.append(
+                AuditFinding(
+                    code="LINE_MATH_MISMATCH",
+                    severity="CRITICAL",
+                    risk_delta=35,
+                    field=f"items[{idx - 1}].claimed_line_total_minor",
+                    message=(
+                        f"Line #{idx} ({item.description}): claimed {item.claimed_line_total_minor} "
+                        f"!= exact {item.quantity} x {item.unit_price_minor} = {item.expected_line_total_minor}"
+                    ),
+                )
+            )
+
+    # 2. Grand total check
+    if entry.claimed_total_minor != computed_total:
+        findings.append(
+            AuditFinding(
+                code="GRAND_TOTAL_MISMATCH",
+                severity="CRITICAL",
+                risk_delta=35,
+                field="claimed_total_minor",
+                message=f"Claimed total {entry.claimed_total_minor} != exact verified total {computed_total}",
+            )
+        )
+
+    # 3. Duplicate bill replay detection
+    if ctx.is_duplicate_bill:
+        findings.append(
+            AuditFinding(
+                code="DUPLICATE_BILL",
+                severity="CRITICAL",
+                risk_delta=60,
+                field="turn_id",
+                message=f"Duplicate bill replay detected for '{entry.merchant}'",
+            )
+        )
+
+    # 4. Spoken prompt-injection & homoglyph spoofing shields
+    scan_blobs = [entry.merchant, entry.notes, *(it.description for it in entry.items)]
+    if ctx.raw_transcript:
+        scan_blobs.append(ctx.raw_transcript)
+    for blob in scan_blobs:
+        hit = detect_voice_prompt_injection(blob)
+        if hit:
+            findings.append(
+                AuditFinding(
+                    code="PROMPT_INJECTION_ATTEMPT",
+                    severity="CRITICAL",
+                    risk_delta=65,
+                    field="transcript",
+                    message=f"Spoken prompt-injection directive ({hit}) blocked by deterministic policy",
+                )
+            )
+            break
+
+    if has_homoglyph_or_invisible_spoofing(entry.merchant):
+        findings.append(
+            AuditFinding(
+                code="MERCHANT_HOMOGLYPH_SPOOFING",
+                severity="CRITICAL",
+                risk_delta=55,
+                field="merchant",
+                message="Confusable Unicode homoglyph or invisible character detected in merchant name",
+            )
+        )
+
+    # 5. Business Email Compromise (BEC) urgent wire / bank-account change signal
+    bec_blob = " ".join([entry.notes, ctx.raw_transcript, *(it.description for it in entry.items)])
+    if bec_blob.strip() and _BEC_BANK_CHANGE_RE.search(bec_blob):
+        findings.append(
+            AuditFinding(
+                code="BEC_BANK_CHANGE_SIGNAL",
+                severity="CRITICAL",
+                risk_delta=50,
+                field="notes",
+                message="Potential BEC fraud: unverified bank/wire change or high-risk payment rail detected",
+            )
+        )
+
+    # 6. Historical vendor price-spike anomaly (> +30% over median)
+    valid_history = [v for v in ctx.vendor_historical_totals_minor if v > 0]
+    if valid_history:
+        baseline = int(median(valid_history))
+        if baseline > 0 and computed_total * 10000 > baseline * (10000 + PRICE_SPIKE_THRESHOLD_BPS):
+            pct_increase = ((computed_total - baseline) * 100) // baseline
+            findings.append(
+                AuditFinding(
+                    code="VENDOR_PRICE_SPIKE",
+                    severity="WARNING",
+                    risk_delta=25,
+                    field="claimed_total_minor",
+                    message=f"Amount is +{pct_increase}% above historical vendor median ({baseline})",
+                )
+            )
+
+    # 7. OBBBA IRS Form 1099-NEC subcontractor tracking (2026: $2,000 | 2027: $2,100)
+    active_tax_year = int(ctx.tax_year)
+    threshold_minor = get_1099_nec_threshold_minor(active_tax_year)
+    threshold_dollars = threshold_minor // 100
+    projected_1099 = 0
+    w9_required = False
+    if entry.currency.upper() == "USD" and ctx.is_subcontractor_payout and entry.entry_type.upper() == "EXPENSE":
+        projected_1099 = max(0, ctx.prior_subcontractor_ytd_minor) + computed_total
+        if projected_1099 >= threshold_minor:
+            if not ctx.has_w9_on_file:
+                w9_required = True
+                findings.append(
+                    AuditFinding(
+                        code="IRS_1099_NEC_EXCEEDED_NO_W9",
+                        severity="WARNING",
+                        risk_delta=20,
+                        field="subcontractor_ytd",
+                        message=(
+                            f"{active_tax_year} IRS 1099-NEC alert: YTD payouts to {entry.merchant} reach "
+                            f"{format_money_for_speech(projected_1099, 'USD')} (>= ${threshold_dollars:,}) "
+                            "without Form W-9 on file"
+                        ),
+                    )
+                )
+            else:
+                findings.append(
+                    AuditFinding(
+                        code="IRS_1099_NEC_THRESHOLD_REACHED",
+                        severity="INFO",
+                        risk_delta=5,
+                        field="subcontractor_ytd",
+                        message=(
+                            f"{active_tax_year} IRS 1099-NEC threshold reached "
+                            f"({format_money_for_speech(projected_1099, 'USD')}); W-9 already on file"
+                        ),
+                    )
+                )
+        elif projected_1099 * 100 >= threshold_minor * IRS_1099_APPROACHING_PCT:
+            pct = (projected_1099 * 100) // threshold_minor
+            w9_required = not ctx.has_w9_on_file
+            findings.append(
+                AuditFinding(
+                    code="IRS_1099_NEC_APPROACHING",
+                    severity="INFO",
+                    risk_delta=5,
+                    field="subcontractor_ytd",
+                    message=(
+                        f"YTD payouts to {entry.merchant} hit {pct}% of the {active_tax_year} "
+                        f"${threshold_dollars:,} IRS 1099-NEC threshold. {IRS_TAXABLE_INCOME_REMINDER}"
+                    ),
+                )
+            )
+
+    # 8. IRS Schedule C category & quarterly tax reserve estimate
+    category_blob = " ".join([entry.merchant, entry.notes, *(it.description for it in entry.items)])
+    schedule_c = "Gross Receipts / Sales (Line 1)" if entry.entry_type.upper() == "SALE" else classify_schedule_c(category_blob)
+    tax_reserve = (
+        compute_tax_minor(computed_total, ESTIMATED_QUARTERLY_TAX_BPS)
+        if entry.entry_type.upper() == "SALE"
+        else 0
+    )
+
+    risk_score = min(100, sum(f.risk_delta for f in findings))
+    blocking_codes = {"DUPLICATE_BILL", "PROMPT_INJECTION_ATTEMPT", "MERCHANT_HOMOGLYPH_SPOOFING"}
+    has_blocker = any(f.code in blocking_codes for f in findings)
+
+    if risk_score >= 60 or has_blocker:
+        verdict = "REJECT_FRAUD"
+    elif risk_score > 0:
+        verdict = "FLAG_FOR_REVIEW"
+    else:
+        verdict = "AUTO_APPROVE"
+
+    return USAuditVerdict(
+        verdict=verdict,
+        risk_score=risk_score,
+        computed_subtotal_minor=computed_subtotal,
+        computed_tax_minor=computed_tax,
+        computed_total_minor=computed_total,
+        schedule_c_category=schedule_c,
+        projected_1099_ytd_minor=projected_1099,
+        w9_required=w9_required,
+        estimated_tax_reserve_minor=tax_reserve,
+        findings=tuple(findings),
+        tax_year=active_tax_year,
+        irs_1099_threshold_minor=threshold_minor,
+        tax_reporting_reminder=IRS_TAXABLE_INCOME_REMINDER,
+    )
+
+
+def build_atc_readback(
+    entry: VoiceLedgerEntry,
+    verdict: USAuditVerdict,
+    lang: str = "en-US",
+    max_chars: int = DEFAULT_MAX_TTS_CHARS,
+) -> str:
+    """Build concise, aviation-style Read-Back & DTMF confirmation speech (en/es/vi)."""
+    norm_lang = lang if lang in SUPPORTED_VOICE_LANGUAGES else "en-US"
+    spoken_total = format_money_for_speech(verdict.computed_total_minor, entry.currency)
+    codes = {f.code for f in verdict.findings}
+
+    if verdict.verdict == "REJECT_FRAUD":
+        if "BEC_BANK_CHANGE_SIGNAL" in codes:
+            raw_map = {
+                "en-US": f"Blocked for safety. Potential bank fraud on {entry.merchant} for {spoken_total}. Verify by known callback first.",
+                "es-US": f"Bloqueado por seguridad. Posible fraude bancario en {entry.merchant} por {spoken_total}. Verifique primero.",
+                "vi-VN": f"Đã chặn khẩn cấp vì nghi lừa đảo đổi tài khoản ở {entry.merchant} số tiền {spoken_total}. Hãy gọi xác minh lại.",
+            }
+        elif "PROMPT_INJECTION_ATTEMPT" in codes:
+            raw_map = {
+                "en-US": "Blocked by security policy. Spoken override instructions are not allowed on ledger entries.",
+                "es-US": "Bloqueado por seguridad. No se permiten comandos para omitir la auditoría.",
+                "vi-VN": "Đã chặn theo chính sách bảo mật. Không cho phép ra lệnh bỏ qua kiểm toán sổ sách.",
+            }
+        else:
+            raw_map = {
+                "en-US": f"Entry held for review. High risk on {entry.merchant}, verified amount is {spoken_total}. Check your web dashboard.",
+                "es-US": f"Registro retenido. Alto riesgo en {entry.merchant}, monto verificado {spoken_total}. Revise su panel web.",
+                "vi-VN": f"Đã tạm giữ đơn rủi ro cao của {entry.merchant}, số tiền kiểm toán là {spoken_total}. Hãy kiểm tra trên màn hình web.",
+            }
+        return sanitize_for_tts(raw_map[norm_lang], max_chars=max_chars)
+
+    alerts: list[str] = []
+    if "LINE_MATH_MISMATCH" in codes or "GRAND_TOTAL_MISMATCH" in codes:
+        alerts.append(
+            {
+                "en-US": f"Math corrected to {spoken_total}.",
+                "es-US": f"Suma corregida a {spoken_total}.",
+                "vi-VN": f"Đã sửa lại tổng đúng là {spoken_total}.",
+            }[norm_lang]
+        )
+    if "IRS_1099_NEC_EXCEEDED_NO_W9" in codes:
+        ytd_txt = format_money_for_speech(verdict.projected_1099_ytd_minor, "USD")
+        alerts.append(
+            {
+                "en-US": f"IRS {verdict.tax_year} 1099 alert: {ytd_txt} YTD, collect W-9.",
+                "es-US": f"Alerta IRS {verdict.tax_year} 1099: {ytd_txt} acumulados, pida el W-9.",
+                "vi-VN": f"Cảnh báo thuế IRS 1099 năm {verdict.tax_year}: lũy kế {ytd_txt}, cần thu mẫu W-9.",
+            }[norm_lang]
+        )
+    elif "IRS_1099_NEC_APPROACHING" in codes:
+        lim_dollars = verdict.irs_1099_threshold_minor // 100
+        alerts.append(
+            {
+                "en-US": f"Near the {lim_dollars:,} dollar 1099 threshold.",
+                "es-US": f"Cerca del límite de {lim_dollars:,} dólares para 1099.",
+                "vi-VN": f"Sắp chạm ngưỡng {lim_dollars:,} đô mẫu 1099.",
+            }[norm_lang]
+        )
+    if "VENDOR_PRICE_SPIKE" in codes:
+        alerts.append(
+            {
+                "en-US": "Price is over 30 percent above normal.",
+                "es-US": "Precio más de 30 por ciento sobre lo normal.",
+                "vi-VN": "Giá cao hơn 30 phần trăm so với mức thường.",
+            }[norm_lang]
+        )
+
+    alert_str = (" " + " ".join(alerts)) if alerts else ""
+    if norm_lang == "es-US":
+        base = f"Confirmando {entry.merchant}: {spoken_total}.{alert_str} Presione 1 o diga confirmar."
+    elif norm_lang == "vi-VN":
+        base = f"Đọc chốt {entry.merchant}: {spoken_total}.{alert_str} Bấm phím 1 hoặc nói xác nhận."
+    else:
+        base = f"Read-back for {entry.merchant}: {spoken_total}.{alert_str} Press 1 or say confirm."
+    return sanitize_for_tts(base, max_chars=max_chars)
+
+
+def _parse_number_to_minor(raw_num: str, currency: str) -> int:
+    cleaned = raw_num.replace(",", "").strip()
+    if currency.upper() in {"VND", "JPY"}:
+        return int(cleaned.split(".", 1)[0])
+    if "." in cleaned:
+        whole, frac = cleaned.split(".", 1)
+        frac2 = (frac + "00")[:2]
+        return int(whole or "0") * 100 + int(frac2)
+    return int(cleaned) * 100
+
+
+_QTY_PRICE_RE = re.compile(
+    r"\b(\d{1,5})\s+(?:[A-Za-zÀ-ỹ\s]{1,28}?)\s+(?:at|@|for|a|giá)\s+\$?(\d[\d,]*(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+_TOTAL_RE = re.compile(
+    r"(?:total|tổng)\s+(?:of\s+|là\s+)?\$?(\d[\d,]*(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+_SINGLE_AMOUNT_RE = re.compile(
+    r"(?:\$|usd\s*|dollars?\s*|dólares?\s*|đô\s*|đồng\s*|vnd\s*)?(\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2})\s*(?:dollars?|dólares?|usd|đô|đồng|vnd)?",
+    re.IGNORECASE,
+)
+_MERCHANT_AFTER_VERB_RE = re.compile(
+    r"\b(?:paid|pay|to|from|for|a|trả|cho)\s+([A-ZÀ-Ỹ][A-Za-zÀ-ỹ0-9'& -]{2,36}?)(?:\s+(?:\$|\d|for|por|tiền|giá|total)|[,.]|$)",
+    re.IGNORECASE,
+)
+
+
+def parse_spoken_entry_deterministic(
+    transcript: str,
+    *,
+    call_sid: str,
+    turn_id: str,
+    default_merchant: str = "Harbor Bean Coffee Roasters",
+    has_w9_on_file: bool = False,
+) -> tuple[VoiceLedgerEntry, USContext] | None:
+    """Deterministic trilingual parser (en/es/vi) for offline & fallback voice turns."""
+    text = " ".join(transcript.strip().split())
+    if not text:
+        return None
+    low = text.lower()
+
+    currency = "VND" if any(tok in low for tok in ("đồng", "vnd", "nghìn")) else "USD"
+    is_sale = any(h in low for h in _SALE_HINTS) and not any(
+        w in low for w in ("paid ", "pay ", "pagué", "pague", "trả ")
+    )
+    entry_type = "SALE" if is_sale else "EXPENSE"
+    is_subcontractor = (entry_type == "EXPENSE") and any(h in low for h in _SUBCONTRACTOR_HINTS)
+
+    merchant = default_merchant
+    m_merch = _MERCHANT_AFTER_VERB_RE.search(text)
+    if m_merch:
+        cand = m_merch.group(1).strip(" -.,")
+        if len(cand) >= 3 and not cand.isdigit():
+            merchant = cand
+
+    qty_match = _QTY_PRICE_RE.search(text)
+    if qty_match:
+        qty = max(1, int(qty_match.group(1)))
+        unit_minor = _parse_number_to_minor(qty_match.group(2), currency)
+        expected_minor = qty * unit_minor
+        tot_match = _TOTAL_RE.search(text)
+        claimed_minor = _parse_number_to_minor(tot_match.group(1), currency) if tot_match else expected_minor
+        item = VoiceLineItem(
+            description=text[:60],
+            quantity=qty,
+            unit_price_minor=unit_minor,
+            claimed_line_total_minor=claimed_minor,
+        )
+    else:
+        nums = [m.group(1) for m in _SINGLE_AMOUNT_RE.finditer(text) if any(ch.isdigit() for ch in m.group(1))]
+        # Filter out pure-year or tax-form tokens like 1099, 2026, W-9
+        money_nums = [n for n in nums if n not in {"1099", "2026", "2027", "9"}]
+        if not money_nums:
+            return None
+        amount_minor = _parse_number_to_minor(money_nums[0], currency)
+        if amount_minor <= 0:
+            return None
+        claimed_minor = amount_minor
+        item = VoiceLineItem(
+            description=text[:60],
+            quantity=1,
+            unit_price_minor=amount_minor,
+            claimed_line_total_minor=amount_minor,
+        )
+
+    entry = VoiceLedgerEntry(
+        call_sid=call_sid,
+        turn_id=turn_id,
+        merchant=merchant,
+        entry_type=entry_type,
+        currency=currency,
+        items=(item,),
+        claimed_total_minor=claimed_minor,
+        tax_rate_bps=0,
+        notes=text[:180],
+    )
+    ctx = USContext(
+        is_subcontractor_payout=is_subcontractor,
+        has_w9_on_file=has_w9_on_file,
+        raw_transcript=text,
+    )
+    return entry, ctx

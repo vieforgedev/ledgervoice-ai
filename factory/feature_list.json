@@ -1,0 +1,167 @@
+{
+  "schema_version": "2.0",
+  "project": "LedgerVoice AI (Twilio Voice AI Hackathon)",
+  "updated_at_utc": "2026-12-13T11:20:00+00:00",
+  "rule": "Rolling-Wave 10/10: zoom into 3-6 vertical slices for active_batch only; 1 slice per session (pending -> passing); run a 20% refactor/hygiene pass every 4-5 completed slices.",
+  "active_batch": {
+    "batch_id": "BATCH_03_LIVE_TWILIO_AND_WEB",
+    "zoom_level": "10/10",
+    "max_active_pending": 6,
+    "completed_since_last_refactor": 0,
+    "last_refactor_at_utc": "2026-12-13T11:20:00+00:00"
+  },
+  "horizon_backlog": [
+    {
+      "horizon": "phase3_jan11_to_jan20_7_10",
+      "summary": "Render HTTPS deployment, real US +1 hotline soak test, and independent 5-layer QA audit with desktop/mobile visual proof."
+    },
+    {
+      "horizon": "phase4_jan21_to_jan24_7_10",
+      "summary": "Under-3-minute YouTube live-call demo video (live call in first 10-15s), README polish, MIT leak scan, and early Devpost submission."
+    }
+  ],
+  "forbidden_early_scope": [
+    "Direct bank OAuth or payment rail money movement",
+    "Multi-tenant enterprise RBAC or SSO billing",
+    "Custom self-hosted STT or TTS neural model training",
+    "Production ERP bi-directional accounting sync",
+    "Opening direct inbound ports on local workstation"
+  ],
+  "features": [
+    {
+      "id": "F001",
+      "title": "Immutable integer-money domain models and synthetic demo fixtures (zero float)",
+      "status": "passing",
+      "batch": "BATCH_01_DAY1_CORE_LOCKS",
+      "verification_cmd": "pytest -q tests/test_day1_tier_a_locks.py -k money",
+      "evidence_path": "tests/test_day1_tier_a_locks.py",
+      "notes": "Lock integer minor units (cents/dong), bounded ceilings, and Unicode homoglyph normalization."
+    },
+    {
+      "id": "F002",
+      "title": "SQLite WAL call-session idempotency store (CallSid + turn_id) and SHA-256 hash chain",
+      "status": "passing",
+      "batch": "BATCH_01_DAY1_CORE_LOCKS",
+      "verification_cmd": "pytest -q tests/test_day1_tier_a_locks.py -k idempotency",
+      "evidence_path": "tests/test_day1_tier_a_locks.py",
+      "notes": "Prevent duplicate ledger writes on call drops or webhook retries; detect row tampering via SHA-256 chain."
+    },
+    {
+      "id": "F003",
+      "title": "Fail-closed Twilio X-Twilio-Signature HMAC-SHA1 validator",
+      "status": "passing",
+      "batch": "BATCH_01_DAY1_CORE_LOCKS",
+      "verification_cmd": "pytest -q tests/test_day1_tier_a_locks.py -k signature",
+      "evidence_path": "tests/test_day1_tier_a_locks.py",
+      "notes": "Empty auth token or empty signature MUST always return False; constant-time hmac.compare_digest."
+    },
+    {
+      "id": "F004",
+      "title": "Monotonic voice latency guard and TTS-safe concise response sanitizer",
+      "status": "passing",
+      "batch": "BATCH_01_DAY1_CORE_LOCKS",
+      "verification_cmd": "pytest -q tests/test_day1_tier_a_locks.py -k voice_policy",
+      "evidence_path": "tests/test_day1_tier_a_locks.py",
+      "notes": "Enforce time.monotonic() turn deadline, strip Markdown/URLs, cap spoken length <= 240 chars."
+    },
+    {
+      "id": "F005",
+      "title": "Automated MIT clean-room scanner and Tier-A pre-push quality gate",
+      "status": "passing",
+      "batch": "BATCH_01_DAY1_CORE_LOCKS",
+      "verification_cmd": "python scripts/pre_push_check.py",
+      "evidence_path": "scripts/pre_push_check.py",
+      "notes": "Verify ruff, mypy product/core/, 6-block factory_gate, MIT leak scan, and pytest coverage >= 80%."
+    },
+    {
+      "id": "F006",
+      "title": "US 2026 OBBBA 1099-NEC ($2,000) threshold, Schedule C tagging, and BEC/spike deterministic auditor",
+      "status": "passing",
+      "batch": "BATCH_02_US_AUDIT_AND_VOICE_RELAY",
+      "verification_cmd": "pytest -q tests/test_us_audit_and_relay.py -k audit",
+      "evidence_path": "tests/test_us_audit_and_relay.py",
+      "notes": "Pure-stdlib integer auditor in product/core/us_audit_rules.py catching 85%/100% 1099-NEC, W-9, BEC, price spikes, and math drift."
+    },
+    {
+      "id": "F007",
+      "title": "Aviation ATC Read-Back confirmation generator and deterministic trilingual parser (en-US, es-US, vi-VN)",
+      "status": "passing",
+      "batch": "BATCH_02_US_AUDIT_AND_VOICE_RELAY",
+      "verification_cmd": "pytest -q tests/test_us_audit_and_relay.py -k readback",
+      "evidence_path": "tests/test_us_audit_and_relay.py",
+      "notes": "Concise spoken confirmations (<= 240 chars) with DTMF prompts across English, Spanish, and Vietnamese."
+    },
+    {
+      "id": "F008",
+      "title": "Twilio ConversationRelay protocol state machine (setup, prompt, text, interrupt, dtmf, language) and TwiML builder",
+      "status": "passing",
+      "batch": "BATCH_02_US_AUDIT_AND_VOICE_RELAY",
+      "verification_cmd": "pytest -q tests/test_us_audit_and_relay.py -k relay",
+      "evidence_path": "tests/test_us_audit_and_relay.py",
+      "notes": "Includes noise-hardened TwiML (interruptSensitivity=low, ignoreBackchannel=true), barge-in cancellation, and dedicated vi-VN switch."
+    },
+    {
+      "id": "F009",
+      "title": "End-to-end trilingual simulated voice-call tests, AST mutation >= 80%, and 6-block factory gate pass",
+      "status": "passing",
+      "batch": "BATCH_02_US_AUDIT_AND_VOICE_RELAY",
+      "verification_cmd": "python scripts/pre_push_check.py",
+      "evidence_path": "tests/test_us_audit_and_relay.py",
+      "notes": "Full offline hermetic voice-call verification with zero flaky sleeps and zero MIT leaks."
+    },
+    {
+      "id": "F010",
+      "title": "Zero-trust low-latency LLM extraction adapter (Groq, Gemini Flash, OpenAI-compatible) with deterministic fallback",
+      "status": "passing",
+      "batch": "BATCH_03_LIVE_TWILIO_AND_WEB",
+      "verification_cmd": "pytest -q tests/test_batch03_live_server.py -k llm",
+      "evidence_path": "product/voice/llm_adapter.py",
+      "notes": "Monotonic timeout guard; LLM extracts structured fields only while integer core audits every amount and rule."
+    },
+    {
+      "id": "F011",
+      "title": "SQLite dashboard ledger queries, synthetic demo seeder, Twilio SMS receipt client, and live event hub",
+      "status": "passing",
+      "batch": "BATCH_03_LIVE_TWILIO_AND_WEB",
+      "verification_cmd": "pytest -q tests/test_batch03_live_server.py -k sms",
+      "evidence_path": "product/voice/sms_receipt.py",
+      "notes": "Adds read-only 1099-NEC summaries, E.164 SMS receipt delivery with fail-safe dry-run, and live dashboard pub-sub."
+    },
+    {
+      "id": "F012",
+      "title": "FastAPI Twilio ConversationRelay webhook (/twiml), WebSocket (/ws/twilio), and 1-tap verification APIs",
+      "status": "passing",
+      "batch": "BATCH_03_LIVE_TWILIO_AND_WEB",
+      "verification_cmd": "pytest -q tests/test_batch03_live_server.py -k server",
+      "evidence_path": "product/voice/server.py",
+      "notes": "Fail-closed X-Twilio-Signature, 64KB cap, barge-in cancellation, /ws/dashboard stream, and browser call simulator API."
+    },
+    {
+      "id": "F013",
+      "title": "Live OLED Dark web verification dashboard and interactive trilingual browser call simulator",
+      "status": "passing",
+      "batch": "BATCH_03_LIVE_TWILIO_AND_WEB",
+      "verification_cmd": "pytest -q tests/test_batch03_live_server.py -k web",
+      "evidence_path": "web/index.html",
+      "notes": "Zero innerHTML XSS, crisp SVG icons, 1099-NEC progress meter, 1-tap SHA-256 confirm card, responsive 390px and 1440px."
+    },
+    {
+      "id": "F014",
+      "title": "Render HTTPS blueprint, full BATCH_03 hermetic test suite, and live desktop/mobile UI verification",
+      "status": "passing",
+      "batch": "BATCH_03_LIVE_TWILIO_AND_WEB",
+      "verification_cmd": "python scripts/pre_push_check.py",
+      "evidence_path": "tests/test_batch03_live_server.py",
+      "notes": "Passes ruff, mypy, 6-block factory gate, MIT firewall across web and Python, pytest coverage >= 80%, and visual check."
+    },
+    {
+      "id": "F015",
+      "title": "Gemini 2.5 Flash primary with Groq failover, 4 ConversationRelay locks, and multi-year OBBBA 2026/2027 tax rules",
+      "status": "passing",
+      "batch": "BATCH_03_LIVE_TWILIO_AND_WEB",
+      "verification_cmd": "pytest -q tests/test_batch03_live_server.py -k up123",
+      "evidence_path": "tests/test_batch03_live_server.py",
+      "notes": "thinking_budget=0, >1.5s/429/5xx Groq failover, applicationReconnect, vi-VN WaveNet/Chirp3-HD/Flash v2.5 guard, interrupt history trim, Render Free dev plan."
+    }
+  ]
+}

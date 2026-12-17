@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LedgerVoice AI — Zero-Trust Voice Bookkeeping &amp; IRS 1099-NEC Guard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar" role="banner">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>LedgerVoice AI</h1>
+          <p class="brand-sub">Twilio ConversationRelay &middot; Zero-Trust Bookkeeping &amp; 2026 IRS 1099-NEC Guard</p>
+        </div>
+      </div>
+
+      <div class="status-pills" aria-label="System status indicators">
+        <span id="ws-pill" class="pill pill-muted">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="ws-pill-text">Connecting...</span>
+        </span>
+        <span id="chain-pill" class="pill pill-ok">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+          <span id="chain-pill-text">SHA-256 Checking</span>
+        </span>
+        <span id="twilio-pill" class="pill pill-muted">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"></path>
+          </svg>
+          <span id="twilio-pill-text">Twilio Checking</span>
+        </span>
+        <button id="refresh-btn" type="button" class="btn btn-ghost btn-sm" aria-label="Refresh dashboard data">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+          <span>Refresh</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Error & Toast Banners -->
+    <div id="error-banner" class="alert-banner alert-danger hidden" role="alert">
+      <div class="alert-body">
+        <strong id="error-banner-title">Connection issue</strong>
+        <span id="error-banner-msg">Unable to reach LedgerVoice server.</span>
+      </div>
+      <button id="retry-btn" type="button" class="btn btn-sm btn-danger-outline">Retry</button>
+    </div>
+
+    <div id="toast-banner" class="toast-banner hidden" role="status" aria-live="polite"></div>
+
+    <!-- KPI Strip -->
+    <section class="kpi-grid" aria-label="Live integer financial metrics">
+      <article class="kpi-card">
+        <span class="kpi-label">Verified Gross Sales (USD)</span>
+        <strong id="kpi-sales" class="kpi-value mono">$0.00</strong>
+        <span class="kpi-meta">Integer cents &middot; Schedule C Line 1</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Verified Expenses (USD)</span>
+        <strong id="kpi-expenses" class="kpi-value mono">$0.00</strong>
+        <span class="kpi-meta">Zero float math &middot; SHA-256 chained</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">2026 IRS 1099-NEC Alerts</span>
+        <strong id="kpi-1099" class="kpi-value mono text-warn">0</strong>
+        <span class="kpi-meta">OBBBA $2,000 threshold (&ge; 85%)</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Audit Chain &amp; Engine</span>
+        <strong id="kpi-chain" class="kpi-value mono text-ok">0 rows</strong>
+        <span id="kpi-engine" class="kpi-meta mono">deterministic-zero-trust</span>
+      </article>
+    </section>
+
+    <!-- Main 2-Column Operations Workspace -->
+    <main class="main-grid">
+      <!-- Left Column: Live 1-Tap Verification Card + Voice Simulator -->
+      <div class="col-stack">
+        <!-- Hero: Live 1-Tap Verification Card -->
+        <section class="card card-hero" aria-labelledby="verify-heading">
+          <div class="card-head">
+            <div>
+              <h2 id="verify-heading">Live 1-Tap Voice Verification Card</h2>
+              <p class="card-sub">Audited in real time before writing to the SHA-256 ledger</p>
+            </div>
+            <span id="pending-badge" class="badge badge-muted">STANDBY</span>
+          </div>
+
+          <div id="pending-loading" class="state-box">
+            <p class="muted">Loading live call state...</p>
+          </div>
+
+          <div id="pending-empty" class="state-box hidden">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+              <line x1="12" y1="19" x2="12" y2="23"></line>
+              <line x1="8" y1="23" x2="16" y2="23"></line>
+            </svg>
+            <p class="state-title">No entry waiting for confirmation</p>
+            <p class="muted">Dial your Twilio +1 hotline or trigger any demo scenario below to watch the live audit card appear instantly.</p>
+          </div>
+
+          <div id="pending-card-body" class="pending-body hidden">
+            <div class="pending-top-row">
+              <div>
+                <span id="pending-type-chip" class="badge badge-info">EXPENSE</span>
+                <h3 id="pending-merchant" class="pending-merchant">--</h3>
+                <p id="pending-schedule-c" class="muted mono-sm">--</p>
+              </div>
+              <div class="pending-amount-box">
+                <span class="amount-label">Verified Exact Total</span>
+                <strong id="pending-verified-amount" class="amount-big mono">$0.00</strong>
+                <span id="pending-claimed-note" class="claimed-note mono-sm"></span>
+              </div>
+            </div>
+
+            <!-- 1099-NEC Progress Bar inside card -->
+            <div id="pending-1099-box" class="meter-box hidden">
+              <div class="meter-row">
+                <span class="meter-title">2026 IRS 1099-NEC Projected YTD ($2,000 OBBBA Limit)</span>
+                <strong id="pending-1099-val" class="mono-sm">$0.00</strong>
+              </div>
+              <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div id="pending-1099-bar" class="progress-fill"></div>
+              </div>
+            </div>
+
+            <!-- Findings List -->
+            <div id="pending-findings" class="findings-list"></div>
+
+            <!-- ATC Read-Back Script -->
+            <div class="readback-box">
+              <span class="readback-label">Aviation ATC Spoken Read-Back</span>
+              <p id="pending-readback" class="readback-text">--</p>
+            </div>
+
+            <!-- 1-Tap Actions -->
+            <div class="action-row">
+              <button id="confirm-card-btn" type="button" class="btn btn-primary">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+                <span>Confirm &amp; Lock SHA-256 (DTMF 1)</span>
+              </button>
+              <button id="cancel-card-btn" type="button" class="btn btn-secondary">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+                  <line x1="18" y1="6" x2="6" y2="18"></line>
+                  <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+                <span>Discard (DTMF 2)</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Live Call Transcript & Interactive Browser Simulator -->
+        <section class="card" aria-labelledby="sim-heading">
+          <div class="card-head">
+            <div>
+              <h2 id="sim-heading">Live Voice Stream &amp; Trilingual Simulator</h2>
+              <p class="card-sub">Mirrors real Twilio ConversationRelay frames (en-US, es-US, dedicated vi-VN)</p>
+            </div>
+            <div class="lang-toggle" role="group" aria-label="Voice language selection">
+              <button type="button" class="lang-btn active" data-lang="en-US">EN</button>
+              <button type="button" class="lang-btn" data-lang="es-US">ES</button>
+              <button type="button" class="lang-btn" data-lang="vi-VN">VI</button>
+            </div>
+          </div>
+
+          <!-- One-Click Hackathon Judge Scenarios -->
+          <div class="scenario-strip" aria-label="One-click test scenarios">
+            <button type="button" class="chip-btn" data-scenario="1099">1099-NEC $2K + W-9 (EN)</button>
+            <button type="button" class="chip-btn chip-danger" data-scenario="bec">BEC Fraud + Math Error (EN)</button>
+            <button type="button" class="chip-btn" data-scenario="es">Subcontractor (ES)</button>
+            <button type="button" class="chip-btn" data-scenario="vi">Nail Salon Tech (VI)</button>
+            <button type="button" class="chip-btn chip-warn" data-scenario="inject">Prompt Injection Test</button>
+          </div>
+
+          <!-- Live Transcript Stream -->
+          <div id="transcript-feed" class="transcript-feed" aria-live="polite">
+            <p class="muted">Awaiting voice call or simulated utterance...</p>
+          </div>
+
+          <!-- Utterance Input + Mic + DTMF -->
+          <form id="sim-form" class="sim-form">
+            <label for="sim-input" class="sr-only">Speak or type a bookkeeping utterance</label>
+            <input
+              id="sim-input"
+              type="text"
+              class="text-input"
+              placeholder="Example: Paid Mike Plumbing 450 dollars for pipe repair"
+              maxlength="500"
+              autocomplete="off"
+            />
+            <button id="mic-btn" type="button" class="btn btn-secondary btn-icon" title="Use browser microphone">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                <line x1="12" y1="19" x2="12" y2="23"></line>
+              </svg>
+              <span>Mic</span>
+            </button>
+            <button id="send-btn" type="submit" class="btn btn-primary">Send Turn</button>
+          </form>
+
+          <!-- DTMF & Barge-in Controls -->
+          <div class="dtmf-bar" aria-label="Twilio DTMF and barge-in controls">
+            <button type="button" class="btn btn-ghost btn-sm dtmf-btn" data-digit="1">DTMF 1 &middot; Confirm</button>
+            <button type="button" class="btn btn-ghost btn-sm dtmf-btn" data-digit="2">DTMF 2 &middot; Cancel</button>
+            <button type="button" class="btn btn-ghost btn-sm dtmf-btn" data-digit="3">DTMF 3 &middot; vi-VN</button>
+            <button type="button" class="btn btn-ghost btn-sm dtmf-btn" data-digit="4">DTMF 4 &middot; es-US</button>
+            <button id="interrupt-btn" type="button" class="btn btn-ghost btn-sm">Barge-In Interrupt</button>
+            <label class="tts-toggle">
+              <input id="tts-checkbox" type="checkbox" />
+              <span>Speak AI Reply</span>
+            </label>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Column: 2026 IRS 1099-NEC Tracker + Tamper-Evident SHA-256 Ledger -->
+      <div class="col-stack">
+        <!-- 2026 IRS 1099-NEC Subcontractor Watchlist -->
+        <section class="card" aria-labelledby="irs-heading">
+          <div class="card-head">
+            <div>
+              <h2 id="irs-heading">2026 OBBBA Form 1099-NEC Tracker</h2>
+              <p class="card-sub">Federal $2,000 reporting threshold &middot; Auto W-9 reminder at 85% / 100%</p>
+            </div>
+            <span class="badge badge-warn">OBBBA $2,000</span>
+          </div>
+          <div id="vendor-1099-list" class="vendor-list">
+            <p class="muted">Loading vendor YTD totals...</p>
+          </div>
+        </section>
+
+        <!-- Tamper-Evident SHA-256 Ledger -->
+        <section class="card" aria-labelledby="ledger-heading">
+          <div class="card-head">
+            <div>
+              <h2 id="ledger-heading">Tamper-Evident SHA-256 Ledger</h2>
+              <p class="card-sub">SQLite WAL &middot; UNIQUE(call_sid, turn_id) idempotency</p>
+            </div>
+            <span id="ledger-count-badge" class="badge badge-ok">0 locked</span>
+          </div>
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Merchant / Notes</th>
+                  <th>Type</th>
+                  <th class="num">Verified</th>
+                  <th>SHA-256</th>
+                </tr>
+              </thead>
+              <tbody id="ledger-tbody">
+                <tr>
+                  <td colspan="5" class="muted">Loading ledger entries...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Twilio Setup & Hardened TwiML Diagnostic -->
+        <section class="card">
+          <details id="twiml-details" class="diag-details">
+            <summary class="diag-summary">
+              <span>Twilio ConversationRelay TwiML &amp; Runtime Diagnostics</span>
+              <span class="muted mono-sm">POST /twiml &middot; WSS /ws/twilio</span>
+            </summary>
+            <div class="diag-body">
+              <div id="runtime-diag-grid" class="diag-grid"></div>
+              <button id="load-twiml-btn" type="button" class="btn btn-secondary btn-sm">Inspect Hardened TwiML XML</button>
+              <pre id="twiml-preview" class="code-block hidden"></pre>
+            </div>
+          </details>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

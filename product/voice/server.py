@@ -1,0 +1,860 @@
+"""Live FastAPI Twilio ConversationRelay Server & Real-Time Web Dashboard Backend.
+
+Exposes:
+  - GET  /health                         Readiness & SHA-256 chain health probe
+  - POST /twiml                          Fail-closed X-Twilio-Signature ConversationRelay TwiML
+  - WS   /ws/twilio                      Live Twilio ConversationRelay WebSocket (with barge-in)
+  - WS   /ws/dashboard                   Real-time event feed for the OLED web verification UI
+  - GET  /api/overview                   KPIs, 2026 1099-NEC tracker, SHA-256 ledger & live sessions
+  - GET  /api/twiml-preview              Read-only TwiML diagnostic preview
+  - POST /api/simulator/turn             Interactive trilingual browser call simulator
+  - POST /api/sessions/{sid}/confirm     1-tap web verification confirm (+ live call & SMS sync)
+  - POST /api/sessions/{sid}/cancel      1-tap web verification discard
+  - GET  / & /static/*                   OLED Dark web dashboard (zero inline scripts/styles)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from product.core.call_session import CallLedgerStore
+from product.core.twilio_security import validate_webhook_payload_size, verify_twilio_signature
+from product.core.us_audit_rules import SUPPORTED_VOICE_LANGUAGES
+from product.core.voice_policy import (
+    DEFAULT_MAX_TTS_CHARS,
+    DEFAULT_VOICE_TIMEOUT_S,
+    detect_voice_prompt_injection,
+)
+from product.voice.llm_adapter import LLMConfig, LowLatencyVoiceExtractor
+from product.voice.relay_protocol import (
+    _CANCEL_WORDS,
+    _CONFIRM_WORDS,
+    DEFAULT_VI_TTS_PROVIDER,
+    DEFAULT_VI_TTS_VOICE,
+    ConversationRelaySession,
+    build_conversation_relay_twiml,
+    stream_text_frames,
+    validate_vi_tts_voice,
+)
+from product.voice.sms_receipt import (
+    LiveEventHub,
+    TwilioSMSConfig,
+    TwilioSMSDispatcher,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+WEB_DIR = REPO_ROOT / "web"
+
+CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "connect-src 'self' ws: wss:; "
+    "img-src 'self' data:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+def load_dotenv_file(dotenv_path: Path) -> dict[str, str]:
+    """Read key=value pairs from a local .env file without external dependencies."""
+    parsed: dict[str, str] = {}
+    if not dotenv_path.is_file():
+        return parsed
+    for raw_line in dotenv_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        k = key.strip()
+        v = val.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in {"'", '"'}:
+            v = v[1:-1]
+        if k:
+            parsed[k] = v
+    return parsed
+
+
+def _build_runtime_env(env_override: Mapping[str, str] | None = None) -> dict[str, str]:
+    if env_override is not None:
+        return {str(k): str(v) for k, v in env_override.items()}
+    merged = load_dotenv_file(REPO_ROOT / ".env")
+    for k, v in os.environ.items():
+        merged[k] = v
+    return merged
+
+
+def _http_to_ws_url(base_url: str, ws_path: str = "/ws/twilio") -> str:
+    clean = base_url.strip().rstrip("/")
+    parsed = urlsplit(clean)
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        ws_scheme = "wss"
+    elif scheme == "http" and (parsed.hostname in {"127.0.0.1", "localhost"}):
+        ws_scheme = "ws"
+    elif scheme in {"wss", "ws"}:
+        ws_scheme = scheme
+    else:
+        ws_scheme = "wss"
+    host = parsed.netloc
+    if not host:
+        return f"wss://ledgervoice-ai.onrender.com{ws_path}"
+    return f"{ws_scheme}://{host}{ws_path}"
+
+
+def _candidate_webhook_urls(request: Request, public_base_url: str) -> list[str]:
+    path = request.url.path
+    query = f"?{request.url.query}" if request.url.query else ""
+    candidates: list[str] = []
+
+    if public_base_url.strip():
+        candidates.append(f"{public_base_url.strip().rstrip('/')}{path}{query}")
+
+    fwd_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip()
+    fwd_host = (
+        request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
+        or request.headers.get("host", "").strip()
+    )
+    if fwd_proto and fwd_host:
+        candidates.append(f"{fwd_proto}://{fwd_host}{path}{query}")
+
+    raw_url = str(request.url)
+    if raw_url not in candidates:
+        candidates.append(raw_url)
+    return candidates
+
+
+def _resolve_public_base_url(request: Request, configured_base_url: str) -> str:
+    if configured_base_url.strip():
+        return configured_base_url.strip().rstrip("/")
+    fwd_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip() or request.url.scheme
+    fwd_host = (
+        request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
+        or request.headers.get("host", "").strip()
+        or request.url.netloc
+    )
+    return f"{fwd_proto}://{fwd_host}".rstrip("/")
+
+
+class SimulatorTurnRequest(BaseModel):
+    call_sid: str = Field(default="CA_BROWSER_DEMO_001", min_length=3, max_length=64)
+    action: str = Field(default="prompt", pattern=r"^(prompt|dtmf|interrupt|reset)$")
+    text: str = Field(default="", max_length=600)
+    digit: str = Field(default="", max_length=2)
+    lang: str = Field(default="en-US", max_length=12)
+    caller_phone: str = Field(default="+15550100199", max_length=24)
+
+
+@dataclass
+class ServerRuntime:
+    """Mutable runtime container injected cleanly into the FastAPI app state."""
+
+    store: CallLedgerStore
+    extractor: LowLatencyVoiceExtractor
+    sms: TwilioSMSDispatcher
+    hub: LiveEventHub
+    twilio_auth_token: str
+    twilio_phone_number: str
+    public_base_url: str
+    vi_tts_provider: str = DEFAULT_VI_TTS_PROVIDER
+    vi_tts_voice: str = DEFAULT_VI_TTS_VOICE
+    ws_ping_interval_s: int = 25
+    max_tts_chars: int = DEFAULT_MAX_TTS_CHARS
+    turn_timeout_s: float = DEFAULT_VOICE_TIMEOUT_S
+    sessions: dict[str, ConversationRelaySession] = field(default_factory=dict)
+    live_sockets: dict[str, WebSocket] = field(default_factory=dict)
+
+    def get_or_create_session(
+        self,
+        call_sid: str,
+        *,
+        caller_phone: str = "",
+        active_lang: str = "en-US",
+    ) -> ConversationRelaySession:
+        sid = call_sid.strip() or "CA_BROWSER_DEMO_001"
+        session = self.sessions.get(sid)
+        if session is None:
+            norm_lang = active_lang if active_lang in SUPPORTED_VOICE_LANGUAGES else "en-US"
+            session = ConversationRelaySession(
+                store=self.store,
+                call_sid=sid,
+                session_id=f"VX_{sid[-10:]}",
+                caller_phone=caller_phone.strip(),
+                active_lang=norm_lang,
+                timeout_s=self.turn_timeout_s,
+            )
+            self.sessions[sid] = session
+        elif caller_phone.strip() and not session.caller_phone:
+            session.caller_phone = caller_phone.strip()
+        return session
+
+    def overview_payload(self) -> dict[str, Any]:
+        metrics = self.store.summary_metrics()
+        entries = self.store.list_recent_entries(limit=30)
+        sessions_list = [s.snapshot() for s in self.sessions.values()]
+        pending_sessions = [s for s in sessions_list if s["pending_entry"] is not None]
+        return {
+            "metrics": metrics,
+            "entries": entries,
+            "active_sessions": sessions_list,
+            "pending_sessions": pending_sessions,
+            "recent_events": self.hub.recent_events()[-25:],
+            "config_status": {
+                "twilio_webhook_locked": bool(self.twilio_auth_token.strip()),
+                "twilio_sms_ready": self.sms.config.is_ready,
+                "twilio_phone_masked": _mask_phone(self.twilio_phone_number),
+                "llm_provider": self.extractor.config.provider,
+                "llm_model": self.extractor.config.model or "deterministic-zero-trust",
+                "llm_fallback_provider": (
+                    self.extractor.config.fallback.provider
+                    if self.extractor.config.fallback and self.extractor.config.fallback.is_remote_enabled
+                    else "none"
+                ),
+                "llm_thinking_budget": self.extractor.config.thinking_budget,
+                "llm_primary_timeout_s": self.extractor.config.primary_timeout_s,
+                "vi_tts_provider": self.vi_tts_provider,
+                "vi_tts_voice": self.vi_tts_voice,
+                "ws_ping_interval_s": self.ws_ping_interval_s,
+                "public_base_url": self.public_base_url or "local-dev",
+                "live_calls_count": len(self.live_sockets),
+            },
+        }
+
+
+def _mask_phone(phone: str) -> str:
+    clean = phone.strip()
+    if len(clean) < 6:
+        return "not-configured"
+    if clean in {"+15550100000", "+18885550100"}:
+        return "demo-placeholder (+1-555)"
+    return f"{clean[:4]}***{clean[-4:]}"
+
+
+async def _send_frames_to_live_call(runtime: ServerRuntime, call_sid: str, frames: list[dict[str, Any]]) -> None:
+    ws = runtime.live_sockets.get(call_sid)
+    if ws is None:
+        return
+    for frame in frames:
+        try:
+            await ws.send_json(frame)
+        except Exception:
+            runtime.live_sockets.pop(call_sid, None)
+            break
+
+
+async def _finalize_commit_side_effects(
+    runtime: ServerRuntime,
+    session: ConversationRelaySession,
+    commit_result: dict[str, Any],
+    *,
+    via: str,
+) -> dict[str, Any] | None:
+    status = str(commit_result.get("status", ""))
+    sms_dict: dict[str, Any] | None = None
+    if status == "CONFIRMED" and commit_result.get("created"):
+        entry = commit_result["entry"]
+        verdict = commit_result["verdict"]
+        rec_id = int(commit_result["record_id"])
+        short_hash = str(commit_result["short_hash"])
+        if session.caller_phone:
+            sms_res = await runtime.sms.send_receipt(
+                to_number=session.caller_phone,
+                record_id=rec_id,
+                entry=entry,
+                verdict=verdict,
+                short_hash=short_hash,
+            )
+            sms_dict = sms_res.to_dict()
+        await runtime.hub.publish(
+            "entry_confirmed",
+            {
+                "call_sid": session.call_sid,
+                "via": via,
+                "record_id": rec_id,
+                "short_hash": short_hash,
+                "merchant": entry.merchant,
+                "verified_total_minor": verdict.computed_total_minor,
+                "currency": entry.currency,
+                "schedule_c_category": verdict.schedule_c_category,
+                "w9_required": verdict.w9_required,
+                "sms_receipt": sms_dict,
+            },
+        )
+    elif status == "BLOCKED_FRAUD":
+        await runtime.hub.publish(
+            "fraud_blocked",
+            {"call_sid": session.call_sid, "via": via, "reason": "high_risk_voice_confirm_denied"},
+        )
+    return sms_dict
+
+
+async def _process_prompt_async(
+    runtime: ServerRuntime,
+    session: ConversationRelaySession,
+    message: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run one prompt turn using LowLatencyVoiceExtractor + deterministic zero-trust audit."""
+    started = time.monotonic()
+    transcript = str(message.get("voicePrompt", "")).strip()
+    incoming_lang = str(message.get("lang", "")).strip()
+    if incoming_lang in {"es", "es-US", "es-MX"} and session.active_lang != "vi-VN":
+        session.active_lang = "es-US"
+
+    if not transcript:
+        return [], {"source": "empty", "latency_ms": 0.0}
+
+    low = transcript.lower().strip(" .!?")
+
+    # Fast-path deterministic intents: language switch, prompt-injection shield, voice confirm/cancel
+    is_lang_switch = (
+        any(k in low for k in ("tiếng việt", "vietnamese", "nói tiếng việt"))
+        or any(k in low for k in ("español", "spanish", "en español"))
+        or "switch to english" in low
+        or "back to english" in low
+    )
+    is_injection = detect_voice_prompt_injection(transcript) is not None
+    is_pending_action = session.pending_entry is not None and (
+        low in _CONFIRM_WORDS
+        or any(low.startswith(w + " ") for w in _CONFIRM_WORDS)
+        or low in _CANCEL_WORDS
+        or any(low.startswith(w + " ") for w in _CANCEL_WORDS)
+    )
+
+    if is_lang_switch or is_injection or is_pending_action:
+        session.last_commit_result = None
+        frames = session.handle_message(message)
+        latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+        sms_dict: dict[str, Any] | None = None
+        if session.last_commit_result is not None:
+            sms_dict = await _finalize_commit_side_effects(
+                runtime,
+                session,
+                session.last_commit_result,
+                via="voice_prompt",
+            )
+        meta: dict[str, Any] = {
+            "source": "blocked_injection" if is_injection else "deterministic_intent",
+            "latency_ms": latency_ms,
+            "active_lang": session.active_lang,
+            "sms_receipt": sms_dict,
+        }
+        await runtime.hub.publish(
+            "voice_turn",
+            {
+                "call_sid": session.call_sid,
+                "lang": session.active_lang,
+                "transcript": transcript,
+                "reply": "".join(str(f.get("token", "")) for f in frames if f.get("type") == "text"),
+                "source": meta["source"],
+                "latency_ms": latency_ms,
+                "blocked": is_injection,
+                "snapshot": session.snapshot(),
+            },
+        )
+        return frames, meta
+
+    # Bookkeeping extraction path (Groq/Gemini Flash with automatic deterministic fallback)
+    session.active_generation_id += 1
+    session.turn_counter += 1
+    turn_id = str(message.get("turnId", "")).strip() or f"turn-{session.turn_counter:04d}"
+    session.transcript_log.append(
+        {"event": "prompt", "turn_id": turn_id, "lang": session.active_lang, "text": transcript}
+    )
+
+    history_before = tuple(session.conversation_history)
+    session.record_user_turn(transcript)
+    extraction = await runtime.extractor.extract(
+        transcript,
+        call_sid=session.call_sid or "CA_SIMULATED_001",
+        turn_id=turn_id,
+        active_lang=session.active_lang,
+        default_merchant=session.default_merchant,
+        has_w9_on_file=session.has_w9_on_file,
+        conversation_history=history_before,
+    )
+
+    if extraction.parsed is None:
+        clarify = {
+            "en-US": "Please state the vendor or item and exact dollar amount, for example: paid Mike Plumbing 450 dollars.",
+            "es-US": "Indique el proveedor y el monto exacto, por ejemplo: pagué 380 dólares a Roberto Roofing.",
+            "vi-VN": "Mời bạn nói rõ tên đối tác hoặc món hàng kèm số tiền cụ thể để tôi kiểm toán giúp.",
+        }[session.active_lang]
+        frames = stream_text_frames(clarify, max_chars=runtime.max_tts_chars)
+        session.record_assistant_turn(clarify)
+        latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+        await runtime.hub.publish(
+            "voice_turn",
+            {
+                "call_sid": session.call_sid,
+                "lang": session.active_lang,
+                "transcript": transcript,
+                "reply": clarify,
+                "source": extraction.source,
+                "fallback_reason": extraction.fallback_reason,
+                "latency_ms": latency_ms,
+                "snapshot": session.snapshot(),
+            },
+        )
+        return frames, {
+            "source": extraction.source,
+            "fallback_reason": extraction.fallback_reason,
+            "latency_ms": latency_ms,
+        }
+
+    entry, base_ctx = extraction.parsed
+    verdict, frames = session.audit_and_stage_entry(entry, base_ctx)
+    latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+    reply_txt = "".join(str(f.get("token", "")) for f in frames if f.get("type") == "text")
+
+    await runtime.hub.publish(
+        "fraud_blocked" if verdict.verdict == "REJECT_FRAUD" else "audit_staged",
+        {
+            "call_sid": session.call_sid,
+            "turn_id": turn_id,
+            "lang": session.active_lang,
+            "transcript": transcript,
+            "reply": reply_txt,
+            "source": extraction.source,
+            "fallback_reason": extraction.fallback_reason,
+            "latency_ms": latency_ms,
+            "entry": entry.to_dict(),
+            "verdict": verdict.to_dict(),
+            "snapshot": session.snapshot(),
+        },
+    )
+    return frames, {
+        "source": extraction.source,
+        "failover_used": extraction.failover_used,
+        "fallback_reason": extraction.fallback_reason,
+        "latency_ms": latency_ms,
+        "verdict": verdict.to_dict(),
+        "entry": entry.to_dict(),
+    }
+
+
+def create_app(
+    *,
+    db_path: str | Path | None = None,
+    env_override: Mapping[str, str] | None = None,
+    extractor: LowLatencyVoiceExtractor | None = None,
+    sms_dispatcher: TwilioSMSDispatcher | None = None,
+    seed_demo: bool | None = None,
+) -> FastAPI:
+    """Create a configured, hermetic FastAPI application for LedgerVoice AI."""
+    env = _build_runtime_env(env_override)
+    resolved_db = Path(db_path) if db_path is not None else Path(env.get("LEDGERVOICE_DB_PATH", "data/ledgervoice.db"))
+    if not resolved_db.is_absolute():
+        resolved_db = REPO_ROOT / resolved_db
+
+    store = CallLedgerStore(resolved_db)
+    should_seed = (
+        seed_demo
+        if seed_demo is not None
+        else env.get("LEDGERVOICE_SEED_SYNTHETIC_DEMO", "1").strip().lower() not in {"0", "false", "no"}
+    )
+    if should_seed:
+        store.seed_synthetic_demo_data()
+
+    try:
+        max_chars = max(80, min(400, int(env.get("VOICE_MAX_RESPONSE_CHARS", str(DEFAULT_MAX_TTS_CHARS)))))
+    except ValueError:
+        max_chars = DEFAULT_MAX_TTS_CHARS
+
+    llm_cfg = LLMConfig.from_env(env)
+    sms_cfg = TwilioSMSConfig.from_env(env)
+    vi_prov, vi_voice = validate_vi_tts_voice(
+        env.get("VI_TTS_PROVIDER", DEFAULT_VI_TTS_PROVIDER),
+        env.get("VI_TTS_VOICE", DEFAULT_VI_TTS_VOICE),
+    )
+    runtime = ServerRuntime(
+        store=store,
+        extractor=extractor or LowLatencyVoiceExtractor(llm_cfg),
+        sms=sms_dispatcher or TwilioSMSDispatcher(sms_cfg),
+        hub=LiveEventHub(history_size=80),
+        twilio_auth_token=env.get("TWILIO_AUTH_TOKEN", "").strip(),
+        twilio_phone_number=env.get("TWILIO_PHONE_NUMBER", "").strip(),
+        public_base_url=env.get("PUBLIC_BASE_URL", "").strip(),
+        vi_tts_provider=vi_prov,
+        vi_tts_voice=vi_voice,
+        ws_ping_interval_s=25,
+        max_tts_chars=max_chars,
+        turn_timeout_s=llm_cfg.timeout_s,
+    )
+
+    app = FastAPI(
+        title="LedgerVoice AI — Zero-Trust Voice Bookkeeping & IRS 1099-NEC Guard",
+        version="0.2.0",
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.runtime = runtime
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Any) -> Response:
+        response: Response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = CSP_HEADER
+        return response
+
+    if WEB_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    async def index_page() -> Response:
+        index_file = WEB_DIR / "index.html"
+        if not index_file.is_file():
+            return JSONResponse({"service": "LedgerVoice AI", "status": "web_assets_missing"}, status_code=200)
+        return FileResponse(str(index_file), media_type="text/html; charset=utf-8")
+
+    @app.get("/health")
+    async def health_check() -> dict[str, Any]:
+        chain_valid, rows = runtime.store.verify_hash_chain()
+        return {
+            "status": "ok" if chain_valid else "degraded_chain",
+            "service": "ledgervoice-ai",
+            "chain_valid": chain_valid,
+            "verified_rows": rows,
+            "twilio_webhook_locked": bool(runtime.twilio_auth_token),
+            "twilio_sms_ready": runtime.sms.config.is_ready,
+            "llm_provider": runtime.extractor.config.provider,
+            "llm_fallback_provider": (
+                runtime.extractor.config.fallback.provider
+                if runtime.extractor.config.fallback and runtime.extractor.config.fallback.is_remote_enabled
+                else "none"
+            ),
+            "llm_thinking_budget": runtime.extractor.config.thinking_budget,
+            "vi_tts_provider": runtime.vi_tts_provider,
+            "vi_tts_voice": runtime.vi_tts_voice,
+            "active_calls": len(runtime.live_sockets),
+        }
+
+    @app.get("/api/overview")
+    async def api_overview() -> dict[str, Any]:
+        return runtime.overview_payload()
+
+    @app.get("/api/twiml-preview")
+    async def api_twiml_preview(request: Request) -> Response:
+        base_url = _resolve_public_base_url(request, runtime.public_base_url)
+        ws_url = _http_to_ws_url(base_url, "/ws/twilio")
+        xml = build_conversation_relay_twiml(
+            ws_url,
+            custom_parameters={"merchant_name": "Harbor Bean Coffee Roasters"},
+            application_reconnect=True,
+            vi_tts_provider=runtime.vi_tts_provider,
+            vi_tts_voice=runtime.vi_tts_voice,
+        )
+        return Response(content=xml, media_type="application/xml")
+
+    @app.post("/twiml")
+    async def twilio_voice_webhook(request: Request) -> Response:
+        body = await request.body()
+        if not validate_webhook_payload_size(body):
+            raise HTTPException(status_code=413, detail="Webhook body exceeds 64 KB safety limit")
+
+        sig_header = request.headers.get("x-twilio-signature", "")
+        params = dict(parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True))
+
+        # Strict fail-closed verification across canonical public/forwarded URLs
+        verified = any(
+            verify_twilio_signature(
+                auth_token=runtime.twilio_auth_token,
+                url=candidate_url,
+                params=params,
+                provided_signature=sig_header,
+            )
+            for candidate_url in _candidate_webhook_urls(request, runtime.public_base_url)
+        )
+        if not verified:
+            raise HTTPException(status_code=403, detail="Invalid or missing X-Twilio-Signature")
+
+        base_url = _resolve_public_base_url(request, runtime.public_base_url)
+        ws_url = _http_to_ws_url(base_url, "/ws/twilio")
+        custom_params: dict[str, str] = {"merchant_name": "Harbor Bean Coffee Roasters"}
+        if params.get("From"):
+            custom_params["caller_phone"] = params["From"]
+        twiml_xml = build_conversation_relay_twiml(
+            ws_url,
+            custom_parameters=custom_params,
+            application_reconnect=True,
+            vi_tts_provider=runtime.vi_tts_provider,
+            vi_tts_voice=runtime.vi_tts_voice,
+        )
+        return Response(content=twiml_xml, media_type="application/xml")
+
+    @app.post("/api/simulator/turn")
+    async def api_simulator_turn(req: SimulatorTurnRequest) -> dict[str, Any]:
+        if req.action == "reset":
+            runtime.sessions.pop(req.call_sid, None)
+            await runtime.hub.publish("session_reset", {"call_sid": req.call_sid})
+            return {
+                "ok": True,
+                "call_sid": req.call_sid,
+                "frames": [],
+                "reply": "Session reset.",
+                "overview": runtime.overview_payload(),
+            }
+
+        session = runtime.get_or_create_session(
+            req.call_sid,
+            caller_phone=req.caller_phone,
+            active_lang=req.lang,
+        )
+        if req.lang in SUPPORTED_VOICE_LANGUAGES and req.action == "prompt" and req.lang != session.active_lang:
+            session.active_lang = req.lang
+
+        frames: list[dict[str, Any]] = []
+        meta: dict[str, Any] = {}
+
+        if req.action == "prompt":
+            frames, meta = await _process_prompt_async(
+                runtime,
+                session,
+                {"type": "prompt", "voicePrompt": req.text, "lang": req.lang},
+            )
+        elif req.action == "dtmf":
+            session.last_commit_result = None
+            frames = session.handle_message({"type": "dtmf", "digit": req.digit})
+            sms_dict: dict[str, Any] | None = None
+            if session.last_commit_result is not None:
+                sms_dict = await _finalize_commit_side_effects(
+                    runtime,
+                    session,
+                    session.last_commit_result,
+                    via=f"dtmf_{req.digit}",
+                )
+            reply_txt = "".join(str(f.get("token", "")) for f in frames if f.get("type") == "text")
+            await runtime.hub.publish(
+                "dtmf_event",
+                {
+                    "call_sid": session.call_sid,
+                    "digit": req.digit,
+                    "active_lang": session.active_lang,
+                    "reply": reply_txt,
+                    "sms_receipt": sms_dict,
+                    "snapshot": session.snapshot(),
+                },
+            )
+            meta = {"digit": req.digit, "active_lang": session.active_lang, "sms_receipt": sms_dict}
+        elif req.action == "interrupt":
+            frames = session.handle_message(
+                {
+                    "type": "interrupt",
+                    "utteranceUntilInterrupt": req.text or "Read-back interrupted by speaker",
+                    "durationUntilInterruptMs": 420,
+                }
+            )
+            await runtime.hub.publish(
+                "barge_in_interrupt",
+                {
+                    "call_sid": session.call_sid,
+                    "utterance_until_interrupt": req.text or "Read-back interrupted by speaker",
+                    "snapshot": session.snapshot(),
+                },
+            )
+            meta = {"interrupted": True, "generation_cancelled": session.active_generation_id}
+
+        reply_text = "".join(str(f.get("token", "")) for f in frames if f.get("type") == "text")
+        return {
+            "ok": True,
+            "call_sid": session.call_sid,
+            "active_lang": session.active_lang,
+            "frames": frames,
+            "reply": reply_text,
+            "meta": meta,
+            "session": session.snapshot(),
+            "overview": runtime.overview_payload(),
+        }
+
+    @app.post("/api/sessions/{call_sid}/confirm")
+    async def api_confirm_session(call_sid: str) -> dict[str, Any]:
+        session = runtime.sessions.get(call_sid)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Active session not found")
+        commit_result, frames = session.commit_pending_with_receipt()
+        await _send_frames_to_live_call(runtime, call_sid, frames)
+        sms_dict = await _finalize_commit_side_effects(runtime, session, commit_result, via="web_1tap")
+        return {
+            "ok": commit_result.get("status") in {"CONFIRMED", "DUPLICATE_IGNORED"},
+            "status": commit_result.get("status"),
+            "record_id": commit_result.get("record_id"),
+            "short_hash": commit_result.get("short_hash", ""),
+            "reply": "".join(str(f.get("token", "")) for f in frames if f.get("type") == "text"),
+            "sms_receipt": sms_dict,
+            "overview": runtime.overview_payload(),
+        }
+
+    @app.post("/api/sessions/{call_sid}/cancel")
+    async def api_cancel_session(call_sid: str) -> dict[str, Any]:
+        session = runtime.sessions.get(call_sid)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Active session not found")
+        cancel_result, frames = session.cancel_pending_with_status()
+        await _send_frames_to_live_call(runtime, call_sid, frames)
+        await runtime.hub.publish(
+            "entry_cancelled",
+            {"call_sid": call_sid, "via": "web_1tap", "snapshot": session.snapshot()},
+        )
+        return {
+            "ok": True,
+            **cancel_result,
+            "reply": "".join(str(f.get("token", "")) for f in frames if f.get("type") == "text"),
+            "overview": runtime.overview_payload(),
+        }
+
+    @app.websocket("/ws/dashboard")
+    async def dashboard_websocket(websocket: WebSocket) -> None:
+        await websocket.accept()
+        queue = runtime.hub.subscribe()
+        try:
+            await websocket.send_json({"type": "initial_state", "overview": runtime.overview_payload()})
+            while True:
+                event = await queue.get()
+                await websocket.send_json(
+                    {
+                        "type": "live_event",
+                        "event": event,
+                        "overview": runtime.overview_payload(),
+                    }
+                )
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            runtime.hub.unsubscribe(queue)
+
+    @app.websocket("/ws/twilio")
+    async def twilio_conversation_relay_ws(websocket: WebSocket) -> None:
+        await websocket.accept()
+        session: ConversationRelaySession | None = None
+        active_prompt_task: asyncio.Task[None] | None = None
+
+        async def _cancel_inflight() -> None:
+            nonlocal active_prompt_task
+            if active_prompt_task is not None and not active_prompt_task.done():
+                active_prompt_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await active_prompt_task
+            active_prompt_task = None
+
+        async def _run_prompt_and_stream(sess: ConversationRelaySession, msg: Mapping[str, Any]) -> None:
+            try:
+                frames, _ = await _process_prompt_async(runtime, sess, msg)
+                for frame in frames:
+                    await websocket.send_json(frame)
+            except asyncio.CancelledError:
+                return
+
+        try:
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    message = json.loads(raw_text)
+                except ValueError:
+                    continue
+                if not isinstance(message, Mapping):
+                    continue
+
+                msg_type = str(message.get("type", "")).strip().lower()
+                if msg_type == "setup":
+                    is_reconnect = str(message.get("reconnect", "")).strip().lower() in {"1", "true", "yes"}
+                    call_sid = str(message.get("callSid", "")).strip() or "CA_TWILIO_LIVE_001"
+                    raw_params = message.get("customParameters")
+                    params = raw_params if isinstance(raw_params, Mapping) else {}
+                    caller = str(message.get("from", "") or params.get("caller_phone", "")).strip()
+                    session = runtime.get_or_create_session(call_sid, caller_phone=caller)
+                    runtime.live_sockets[call_sid] = websocket
+                    setup_frames = session.handle_message(message)
+                    for frame in setup_frames:
+                        await websocket.send_json(frame)
+                    await runtime.hub.publish(
+                        "call_reconnected" if is_reconnect else "call_connected",
+                        {
+                            "call_sid": session.call_sid,
+                            "active_lang": session.active_lang,
+                            "caller_masked": _mask_phone(session.caller_phone),
+                            "reconnect_count": session.reconnect_count,
+                            "snapshot": session.snapshot(),
+                        },
+                    )
+                    continue
+
+                if session is None:
+                    session = runtime.get_or_create_session("CA_TWILIO_LIVE_001")
+                    runtime.live_sockets[session.call_sid] = websocket
+
+                if msg_type == "interrupt":
+                    await _cancel_inflight()
+                    session.handle_message(message)
+                    await runtime.hub.publish(
+                        "barge_in_interrupt",
+                        {
+                            "call_sid": session.call_sid,
+                            "utterance_until_interrupt": str(message.get("utteranceUntilInterrupt", "")),
+                            "snapshot": session.snapshot(),
+                        },
+                    )
+                    continue
+
+                if msg_type == "dtmf":
+                    await _cancel_inflight()
+                    session.last_commit_result = None
+                    dtmf_frames = session.handle_message(message)
+                    for frame in dtmf_frames:
+                        await websocket.send_json(frame)
+                    sms_dict: dict[str, Any] | None = None
+                    if session.last_commit_result is not None:
+                        sms_dict = await _finalize_commit_side_effects(
+                            runtime,
+                            session,
+                            session.last_commit_result,
+                            via=f"twilio_dtmf_{message.get('digit', '')}",
+                        )
+                    await runtime.hub.publish(
+                        "dtmf_event",
+                        {
+                            "call_sid": session.call_sid,
+                            "digit": str(message.get("digit", "")),
+                            "active_lang": session.active_lang,
+                            "sms_receipt": sms_dict,
+                            "snapshot": session.snapshot(),
+                        },
+                    )
+                    continue
+
+                if msg_type == "prompt":
+                    await _cancel_inflight()
+                    active_prompt_task = asyncio.create_task(_run_prompt_and_stream(session, message))
+                    continue
+
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await _cancel_inflight()
+            if session is not None:
+                runtime.live_sockets.pop(session.call_sid, None)
+                await runtime.hub.publish(
+                    "call_disconnected",
+                    {"call_sid": session.call_sid, "snapshot": session.snapshot()},
+                )
+
+    return app
+
+
+app = create_app()
