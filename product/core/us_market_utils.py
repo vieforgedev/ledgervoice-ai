@@ -55,13 +55,24 @@ _LEADING_THE_RE = re.compile(r"^the\s+", re.IGNORECASE)
 _NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9\u00c0-\u024f\u1e00-\u1eff\s]+")
 
 # M06: PCI-DSS & PII redaction regexes
-_SSN_HYPHEN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_SSN_LABELED_RE = re.compile(r"\b(?:ssn|social\s+security(?:\s+number)?|số\s+an\s+sinh)\s*(?:is|number|#|:)?\s*(\d{3}[\s-]?\d{2}[\s-]?\d{4})\b", re.IGNORECASE)
+_SSN_HYPHEN_RE = re.compile(r"\b\d{3}[-.]\d{2}[-.]\d{4}\b")
+_SSN_LABELED_RE = re.compile(
+    r"\b(?:ssn|social\s+security(?:\s+number)?|số\s+an\s+sinh|so\s+an\s+sinh)\s*(?:is|number|#|:)?\s*(\d{3}[\s.-]?\d{2}[\s.-]?\d{4})\b",
+    re.IGNORECASE,
+)
+_EIN_LABELED_RE = re.compile(
+    r"\b(?:ein|fein|tax\s*id(?:\s+number)?|mã\s+số\s+thuế)\s*(?:is|number|#|:)?\s*(\d{2}[-\s]?\d{7})\b",
+    re.IGNORECASE,
+)
+_CVV_LABELED_RE = re.compile(
+    r"\b(?:cvv|cvc|cid|security\s+code|mã\s+bảo\s+mật\s+thẻ)\s*(?:is|number|#|:)?\s*(\d{3,4})\b",
+    re.IGNORECASE,
+)
 _BANK_NUM_RE = re.compile(
     r"\b(?:routing|account|acct|số\s+tài\s+khoản|so\s+tai\s+khoan|cuenta)\s*(?:number|num|no\.?|#|:)?\s*(\d{7,17})\b",
     re.IGNORECASE,
 )
-_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[\s-]?){13,19}(?!\d)")
+_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)\d(?:[\s-]?\d){12,18}(?!\d)")
 
 # M01: Payment rail matchers (accent-folded)
 _PAYMENT_RAIL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -97,6 +108,7 @@ _MILEAGE_RE = re.compile(
 
 # M10: Spoken money idioms (English + Vietnamese-American)
 _SPOKEN_MONEY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bhalf\s+a\s+grand\b", re.IGNORECASE), "$500"),
     (re.compile(r"\ba\s+grand\s+and\s+a\s+half\b", re.IGNORECASE), "$1500"),
     (re.compile(r"\btwo\s+grand\s+and\s+a\s+half\b", re.IGNORECASE), "$2500"),
     (re.compile(r"\bone\s+grand\b|\ba\s+grand\b", re.IGNORECASE), "$1000"),
@@ -202,7 +214,24 @@ def redact_sensitive_pii(text: str) -> tuple[str, tuple[str, ...]]:
 
     redacted = _SSN_LABELED_RE.sub(_replace_labeled_ssn, redacted)
 
-    # 3. Context-labeled bank routing/account numbers (7-17 digits)
+    # 3. Labeled EIN / Tax ID & CVV / Security code
+    def _replace_ein(match: re.Match[str]) -> str:
+        if "TAX_ID" not in labels:
+            labels.append("TAX_ID")
+        prefix = match.group(0)[: match.start(1) - match.start(0)]
+        return f"{prefix}[REDACTED-TAXID]"
+
+    redacted = _EIN_LABELED_RE.sub(_replace_ein, redacted)
+
+    def _replace_cvv(match: re.Match[str]) -> str:
+        if "PCI_CVV" not in labels:
+            labels.append("PCI_CVV")
+        prefix = match.group(0)[: match.start(1) - match.start(0)]
+        return f"{prefix}[REDACTED-CVV]"
+
+    redacted = _CVV_LABELED_RE.sub(_replace_cvv, redacted)
+
+    # 4. Context-labeled bank routing/account numbers (7-17 digits)
     def _replace_bank_num(match: re.Match[str]) -> str:
         if "BANK_ACCOUNT_NUMBER" not in labels:
             labels.append("BANK_ACCOUNT_NUMBER")
@@ -249,6 +278,21 @@ def detect_entity_and_special_1099(text: str, merchant: str = "") -> tuple[str, 
     return entity_type, is_attorney, is_medical
 
 
+_K_MULTIPLIER_RE = re.compile(r"\b(\d{1,5}(?:\.\d{1,2})?)\s*k\b", re.IGNORECASE)
+_VI_TRIEU_RUOI_RE = re.compile(r"\b(\d{1,4})\s*(?:triệu|trieu)\s*(?:rưỡi|ruoi)\b", re.IGNORECASE)
+_VI_TRIEU_RE = re.compile(r"\b(\d{1,4}(?:\.\d{1,2})?)\s*(?:triệu|trieu)\b", re.IGNORECASE)
+_VI_NGHIN_RE = re.compile(r"\b(\d{1,5}(?:\.\d{1,2})?)\s*(?:nghìn|nghin|ngàn|ngan)\b", re.IGNORECASE)
+
+
+def _scale_decimal_str(raw: str, factor: int) -> str:
+    if "." in raw:
+        w, f = raw.split(".", 1)
+        scale = 10 ** len(f)
+        val = (int(w or "0") * scale + int(f or "0")) * factor // scale
+        return str(val)
+    return str(int(raw) * factor)
+
+
 def normalize_spoken_money_idioms(text: str) -> str:
     """Convert U.S. & Vietnamese-American spoken money slang to canonical numeric form (M10)."""
     if not text:
@@ -256,6 +300,10 @@ def normalize_spoken_money_idioms(text: str) -> str:
     out = text
     for pattern, repl in _SPOKEN_MONEY_PATTERNS:
         out = pattern.sub(repl, out)
+    out = _VI_TRIEU_RUOI_RE.sub(lambda m: str(int(m.group(1)) * 1_000_000 + 500_000), out)
+    out = _VI_TRIEU_RE.sub(lambda m: _scale_decimal_str(m.group(1), 1_000_000), out)
+    out = _VI_NGHIN_RE.sub(lambda m: _scale_decimal_str(m.group(1), 1_000), out)
+    out = _K_MULTIPLIER_RE.sub(lambda m: _scale_decimal_str(m.group(1), 1_000), out)
     return out
 
 

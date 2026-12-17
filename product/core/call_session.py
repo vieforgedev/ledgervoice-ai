@@ -53,6 +53,19 @@ CREATE INDEX IF NOT EXISTS idx_ledger_currency_type
 """
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe_text(value: Any) -> str:
+    """Neutralize OWASP CSV/Excel Formula Injection on user-controlled text columns."""
+    s = str(value if value is not None else "")
+    if not s:
+        return ""
+    if s[0] in _CSV_FORMULA_PREFIXES or s.lstrip(" ")[0:1] in _CSV_FORMULA_PREFIXES:
+        return "'" + s
+    return s
+
+
 def compute_entry_hash(
     entry: VoiceLedgerEntry,
     confirmation_status: str,
@@ -544,17 +557,17 @@ class CallLedgerStore:
                     local_date,
                     item["id"],
                     item["entry_type"],
-                    item["merchant"],
-                    item["normalized_merchant"],
-                    item["payment_method"],
+                    _csv_safe_text(item["merchant"]),
+                    _csv_safe_text(item["normalized_merchant"]),
+                    _csv_safe_text(item["payment_method"]),
                     cur,
                     amt_fmt,
                     tip_fmt,
                     ret_fmt,
                     "YES" if item["irs_1099_eligible"] else "NO",
-                    item["business_purpose"],
+                    _csv_safe_text(item["business_purpose"]),
                     item["short_hash"],
-                    item["notes"],
+                    _csv_safe_text(item["notes"]),
                 ]
             )
         return buf.getvalue()

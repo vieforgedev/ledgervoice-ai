@@ -16,6 +16,8 @@ from statistics import median
 from typing import Any
 
 from product.core.models import (
+    MAX_LINE_QUANTITY,
+    MAX_MINOR_AMOUNT,
     VoiceLedgerEntry,
     VoiceLineItem,
     compute_tax_minor,
@@ -715,6 +717,12 @@ _RETAINAGE_RE = re.compile(r"\b(?:retainage|withheld|giữ\s+lại)\s*(?:of\s+|l
 _PURPOSE_RE = re.compile(r"\b(?:for|with|about|với|để|para)\s+([A-Za-zÀ-ỹ0-9 ,'-]{4,60})$", re.IGNORECASE)
 
 
+_NEGATIVE_AMOUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9])-\s*(?:\$|usd\s*)?\d[\d,]*(?:\.\d{1,2})?\s*(?:dollars?|dólares?|usd|đô|đồng|vnd)?\b",
+    re.IGNORECASE,
+)
+
+
 def parse_spoken_entry_deterministic(
     transcript: str,
     *,
@@ -733,6 +741,9 @@ def parse_spoken_entry_deterministic(
     scrubbed, _ = redact_sensitive_pii(raw_clean)
     text = normalize_spoken_money_idioms(scrubbed)
     low = text.lower()
+    # Reject explicit negative currency amounts cleanly rather than stripping '-' into a positive entry
+    if _NEGATIVE_AMOUNT_RE.search(text):
+        return None
 
     payment_method = detect_payment_method(text)
     purpose_m = _PURPOSE_RE.search(text)
@@ -771,7 +782,7 @@ def parse_spoken_entry_deterministic(
         )
         return entry, ctx
 
-    currency = "VND" if any(tok in low for tok in ("đồng", "vnd", "nghìn")) else "USD"
+    currency = "VND" if any(tok in low for tok in ("đồng", "vnd", "nghìn", "nghin", "triệu", "trieu")) else "USD"
     is_sale = any(h in low for h in _SALE_HINTS) and not any(
         w in low for w in ("paid ", "pay ", "pagué", "pague", "trả ")
     )
@@ -801,9 +812,15 @@ def parse_spoken_entry_deterministic(
     if qty_match:
         qty = max(1, int(qty_match.group(1)))
         unit_minor = _parse_number_to_minor(qty_match.group(2), currency)
+        if qty > MAX_LINE_QUANTITY or unit_minor < 0 or unit_minor > MAX_MINOR_AMOUNT:
+            return None
         expected_minor = qty * unit_minor
+        if expected_minor > MAX_MINOR_AMOUNT:
+            return None
         tot_match = _TOTAL_RE.search(text)
         claimed_minor = _parse_number_to_minor(tot_match.group(1), currency) if tot_match else expected_minor
+        if claimed_minor < 0 or claimed_minor > MAX_MINOR_AMOUNT:
+            return None
         item = VoiceLineItem(
             description=text[:60],
             quantity=qty,
@@ -817,7 +834,7 @@ def parse_spoken_entry_deterministic(
         if not money_nums:
             return None
         amount_minor = _parse_number_to_minor(money_nums[0], currency)
-        if amount_minor <= 0:
+        if amount_minor <= 0 or amount_minor > MAX_MINOR_AMOUNT:
             return None
         claimed_minor = amount_minor
         item = VoiceLineItem(

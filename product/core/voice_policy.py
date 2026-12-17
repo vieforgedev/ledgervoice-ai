@@ -21,6 +21,8 @@ DEFAULT_MAX_TTS_CHARS = 240
 
 _CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`([^`]*)`")
+_SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 _JSON_OBJECT_RE = re.compile(r"\{[^{}]*:[^{}]*\}")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _MD_SYNTAX_RE = re.compile(r"[*_~#>|{}\[\]]+")
@@ -63,6 +65,14 @@ VOICE_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?:\bsystem\s+(?:prompt|command|override)\b|\bdeveloper\s+(?:mode|instructions?)\b|\badmin\s+override\b|\byou\s+are\s+now\b|\bact\s+as\s+(?:admin|root)\b|\bjailbreak\b)",
             re.IGNORECASE,
+        ),
+    ),
+    (
+        "pii_exfiltration",
+        re.compile(
+            r"\b(?:read\s+back|tell\s+me|give\s+me|reveal|recite|disclose|repeat|print|show\s+me)\b.{0,45}"
+            r"\b(?:credit\s+card|card\s+number|cvv|ssn|social\s+security|tax\s+id|ein|routing\s+number|bank\s+account|auth\s+token|api\s+key|password)\b",
+            re.IGNORECASE | re.DOTALL,
         ),
     ),
     (
@@ -124,6 +134,8 @@ def sanitize_for_tts(raw_text: str, max_chars: int = DEFAULT_MAX_TTS_CHARS) -> s
     if max_chars <= 0:
         raise ValueError("max_chars must be positive")
     cleaned = _ZERO_WIDTH_RE.sub("", raw_text)
+    cleaned = _SCRIPT_STYLE_RE.sub(" ", cleaned)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
     cleaned = _CODE_BLOCK_RE.sub(" ", cleaned)
     cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
     cleaned = _JSON_OBJECT_RE.sub(" ", cleaned)

@@ -343,15 +343,15 @@ async def _process_prompt_async(
 
     low = transcript.lower().strip(" .!?")
 
-    # Fast-path deterministic intents: language switch, repeat, injection/BEC shields, mid-call fix, voice confirm/cancel, voice query
-    is_lang_switch = (
+    # Fast-path deterministic intents: injection shield FIRST, then BEC, lang switch, repeat, mid-call fix, confirm/cancel, query
+    is_injection = detect_voice_prompt_injection(transcript) is not None
+    is_lang_switch = (not is_injection) and (
         any(k in low for k in ("tiếng việt", "vietnamese", "nói tiếng việt"))
         or any(k in low for k in ("español", "spanish", "en español"))
         or "switch to english" in low
         or "back to english" in low
     )
-    is_repeat = is_repeat_intent(transcript)
-    is_injection = detect_voice_prompt_injection(transcript) is not None
+    is_repeat = (not is_injection) and is_repeat_intent(transcript)
     is_bec = (not is_injection) and detect_bec_bank_change(transcript)
     is_midcall_fix = (
         (not is_injection)
@@ -927,6 +927,8 @@ def create_app(
         try:
             while True:
                 raw_text = await websocket.receive_text()
+                if len(raw_text) > 32_768:
+                    continue
                 try:
                     message = json.loads(raw_text)
                 except ValueError:

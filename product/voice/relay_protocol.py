@@ -19,7 +19,7 @@ from html import escape as xml_escape
 from typing import Any
 
 from product.core.call_session import CallLedgerStore
-from product.core.models import VoiceLedgerEntry, VoiceLineItem, format_money_for_speech
+from product.core.models import MAX_MINOR_AMOUNT, VoiceLedgerEntry, VoiceLineItem, format_money_for_speech
 from product.core.us_audit_rules import (
     SUPPORTED_VOICE_LANGUAGES,
     USAuditVerdict,
@@ -105,7 +105,7 @@ def extract_midcall_amount_correction(transcript: str) -> int | None:
         amt = int(whole or "0") * 100 + int((frac + "00")[:2])
     else:
         amt = int(raw) * 100
-    return amt if amt > 0 else None
+    return amt if 0 < amt <= MAX_MINOR_AMOUNT else None
 
 
 def detect_voice_query(transcript: str) -> tuple[str, str] | None:
@@ -437,12 +437,17 @@ class ConversationRelaySession:
                     self.conversation_history.pop(idx)
                 break
 
+        raw_dur = message.get("durationUntilInterruptMs", 0)
+        try:
+            dur_ms = max(0, int(raw_dur or 0))
+        except (TypeError, ValueError):
+            dur_ms = 0
         self.transcript_log.append(
             {
                 "event": "interrupt",
                 "generation_cancelled": self.active_generation_id,
                 "utterance_until_interrupt": partial,
-                "duration_ms": int(message.get("durationUntilInterruptMs", 0) or 0),
+                "duration_ms": dur_ms,
             }
         )
         return []
@@ -650,19 +655,7 @@ class ConversationRelaySession:
 
         low = transcript.lower().strip(" .!?")
 
-        # Language switch voice intents
-        if any(k in low for k in ("tiếng việt", "vietnamese", "nói tiếng việt")):
-            return self._switch_language("vi-VN")
-        if any(k in low for k in ("español", "spanish", "en español")):
-            return self._switch_language("es-US")
-        if "switch to english" in low or "back to english" in low:
-            return self._switch_language("en-US")
-
-        # Repeat last read-back accessibility command (M24)
-        if is_repeat_intent(transcript):
-            return self._repeat_last_readback()
-
-        # Hard zero-trust spoken injection check BEFORE any confirmation or parsing
+        # Hard zero-trust spoken injection & PII exfiltration check FIRST (before repeat/lang/confirm)
         if detect_voice_prompt_injection(transcript):
             blocked = {
                 "en-US": (
@@ -681,6 +674,18 @@ class ConversationRelaySession:
             self.last_readback = blocked
             self.record_assistant_turn(blocked)
             return stream_text_frames(blocked)
+
+        # Language switch voice intents
+        if any(k in low for k in ("tiếng việt", "vietnamese", "nói tiếng việt")):
+            return self._switch_language("vi-VN")
+        if any(k in low for k in ("español", "spanish", "en español")):
+            return self._switch_language("es-US")
+        if "switch to english" in low or "back to english" in low:
+            return self._switch_language("en-US")
+
+        # Repeat last read-back accessibility command (M24)
+        if is_repeat_intent(transcript):
+            return self._repeat_last_readback()
 
         # Hard zero-trust BEC bank-account change shield (even if no dollar amount is stated)
         if detect_bec_bank_change(transcript):
