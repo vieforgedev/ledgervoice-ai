@@ -11,9 +11,14 @@ import unicodedata
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from product.core.us_market_utils import (
+    ALL_PAYMENT_METHODS,
+    canonical_merchant_key,
+)
+
 SUPPORTED_CURRENCIES = frozenset({"USD", "VND", "EUR", "GBP", "SGD", "JPY"})
 ZERO_DECIMAL_CURRENCIES = frozenset({"VND", "JPY"})
-VALID_ENTRY_TYPES = frozenset({"SALE", "EXPENSE"})
+VALID_ENTRY_TYPES = frozenset({"SALE", "EXPENSE", "CREDIT_MEMO"})
 
 # Explicit bounded ceilings well below signed 64-bit SQLite INTEGER max (9.22e18)
 MAX_MINOR_AMOUNT = 10**15
@@ -157,6 +162,12 @@ class VoiceLedgerEntry:
     claimed_total_minor: int
     tax_rate_bps: int = 0
     notes: str = ""
+    payment_method: str = "unspecified"
+    business_purpose: str = ""
+    tip_minor: int = 0
+    retainage_minor: int = 0
+    reversal_of_id: int | None = None
+    caller_phone: str = ""
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.call_sid, "call_sid")
@@ -178,12 +189,21 @@ class VoiceLedgerEntry:
         bps = _require_int(self.tax_rate_bps, "tax_rate_bps")
         if bps < 0 or bps > MAX_TAX_RATE_BPS:
             raise ValueError(f"tax_rate_bps must be between 0 and {MAX_TAX_RATE_BPS}")
-        if "\x00" in self.notes:
-            raise ValueError("notes must not contain NUL bytes")
+        if "\x00" in self.notes or "\x00" in self.business_purpose:
+            raise ValueError("notes and business_purpose must not contain NUL bytes")
+        pm = (self.payment_method or "unspecified").strip().lower()
+        if pm not in ALL_PAYMENT_METHODS:
+            raise ValueError(f"Unsupported payment_method: {self.payment_method}")
+        tip = _require_int(self.tip_minor, "tip_minor")
+        if tip < 0 or tip > MAX_MINOR_AMOUNT:
+            raise ValueError(f"tip_minor must be between 0 and {MAX_MINOR_AMOUNT}")
+        ret = _require_int(self.retainage_minor, "retainage_minor")
+        if ret < 0 or ret > MAX_MINOR_AMOUNT:
+            raise ValueError(f"retainage_minor must be between 0 and {MAX_MINOR_AMOUNT}")
 
     @property
     def normalized_merchant(self) -> str:
-        return " ".join(normalize_identifier_text(self.merchant).lower().split())
+        return canonical_merchant_key(normalize_identifier_text(self.merchant))
 
     @property
     def computed_subtotal_minor(self) -> int:
@@ -218,4 +238,10 @@ class VoiceLedgerEntry:
             "computed_total_minor": self.computed_total_minor,
             "tax_rate_bps": self.tax_rate_bps,
             "notes": self.notes,
+            "payment_method": (self.payment_method or "unspecified").strip().lower(),
+            "business_purpose": self.business_purpose,
+            "tip_minor": self.tip_minor,
+            "retainage_minor": self.retainage_minor,
+            "reversal_of_id": self.reversal_of_id,
+            "caller_phone": self.caller_phone,
         }

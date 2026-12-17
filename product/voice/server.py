@@ -38,6 +38,7 @@ from product.core.us_audit_rules import (
     detect_bec_bank_change,
     parse_spoken_entry_deterministic,
 )
+from product.core.us_market_utils import redact_sensitive_pii
 from product.core.voice_policy import (
     DEFAULT_MAX_TTS_CHARS,
     DEFAULT_VOICE_TIMEOUT_S,
@@ -51,6 +52,9 @@ from product.voice.relay_protocol import (
     DEFAULT_VI_TTS_VOICE,
     ConversationRelaySession,
     build_conversation_relay_twiml,
+    detect_voice_query,
+    extract_midcall_amount_correction,
+    is_repeat_intent,
     stream_text_frames,
     validate_vi_tts_voice,
 )
@@ -178,6 +182,8 @@ class ServerRuntime:
     public_base_url: str
     vi_tts_provider: str = DEFAULT_VI_TTS_PROVIDER
     vi_tts_voice: str = DEFAULT_VI_TTS_VOICE
+    us_timezone: str = "America/New_York"
+    state_code: str = ""
     ws_ping_interval_s: int = 25
     max_tts_chars: int = DEFAULT_MAX_TTS_CHARS
     turn_timeout_s: float = DEFAULT_VOICE_TIMEOUT_S
@@ -202,20 +208,23 @@ class ServerRuntime:
                 caller_phone=caller_phone.strip(),
                 active_lang=norm_lang,
                 timeout_s=self.turn_timeout_s,
+                us_timezone=self.us_timezone,
+                state_code=self.state_code,
             )
             self.sessions[sid] = session
         elif caller_phone.strip() and not session.caller_phone:
             session.caller_phone = caller_phone.strip()
         return session
 
-    def overview_payload(self) -> dict[str, Any]:
+    def overview_payload(self, *, caller_filter: str = "") -> dict[str, Any]:
         metrics = self.store.summary_metrics()
-        entries = self.store.list_recent_entries(limit=30)
+        entries = self.store.list_recent_entries(limit=30, caller_filter=caller_filter)
         sessions_list = [s.snapshot() for s in self.sessions.values()]
         pending_sessions = [s for s in sessions_list if s["pending_entry"] is not None]
         return {
             "metrics": metrics,
             "entries": entries,
+            "caller_filter": caller_filter,
             "active_sessions": sessions_list,
             "pending_sessions": pending_sessions,
             "recent_events": self.hub.recent_events()[-25:],
@@ -234,6 +243,7 @@ class ServerRuntime:
                 "llm_primary_timeout_s": self.extractor.config.primary_timeout_s,
                 "vi_tts_provider": self.vi_tts_provider,
                 "vi_tts_voice": self.vi_tts_voice,
+                "us_timezone": self.us_timezone,
                 "ws_ping_interval_s": self.ws_ping_interval_s,
                 "public_base_url": self.public_base_url or "local-dev",
                 "live_calls_count": len(self.live_sockets),
@@ -317,7 +327,11 @@ async def _process_prompt_async(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run one prompt turn using LowLatencyVoiceExtractor + deterministic zero-trust audit."""
     started = time.monotonic()
-    transcript = str(message.get("voicePrompt", "")).strip()
+    raw_transcript = str(message.get("voicePrompt", "")).strip()
+    transcript, pii_labels = redact_sensitive_pii(raw_transcript)
+    session.last_pii_redacted = pii_labels
+    clean_message = dict(message)
+    clean_message["voicePrompt"] = transcript
     incoming_lang = str(message.get("lang", "")).strip()
     if incoming_lang in {"vi", "vi-VN"}:
         session.active_lang = "vi-VN"
@@ -329,23 +343,37 @@ async def _process_prompt_async(
 
     low = transcript.lower().strip(" .!?")
 
-    # Fast-path deterministic intents: language switch, prompt-injection shield, BEC hold shield, voice confirm/cancel
+    # Fast-path deterministic intents: language switch, repeat, injection/BEC shields, mid-call fix, voice confirm/cancel, voice query
     is_lang_switch = (
         any(k in low for k in ("tiếng việt", "vietnamese", "nói tiếng việt"))
         or any(k in low for k in ("español", "spanish", "en español"))
         or "switch to english" in low
         or "back to english" in low
     )
+    is_repeat = is_repeat_intent(transcript)
     is_injection = detect_voice_prompt_injection(transcript) is not None
     is_bec = (not is_injection) and detect_bec_bank_change(transcript)
+    is_midcall_fix = (
+        (not is_injection)
+        and (not is_bec)
+        and session.pending_entry is not None
+        and extract_midcall_amount_correction(transcript) is not None
+    )
     is_pending_action = session.pending_entry is not None and (
         low in _CONFIRM_WORDS
         or any(low.startswith(w + " ") for w in _CONFIRM_WORDS)
         or low in _CANCEL_WORDS
         or any(low.startswith(w + " ") for w in _CANCEL_WORDS)
     )
+    is_query = (
+        (not is_injection)
+        and (not is_bec)
+        and (not is_midcall_fix)
+        and (not is_pending_action)
+        and detect_voice_query(transcript) is not None
+    )
 
-    if is_lang_switch or is_injection or is_bec or is_pending_action:
+    if is_lang_switch or is_repeat or is_injection or is_bec or is_midcall_fix or is_pending_action or is_query:
         session.last_commit_result = None
         bec_verdict_dict: dict[str, Any] | None = None
         bec_entry_dict: dict[str, Any] | None = None
@@ -363,6 +391,7 @@ async def _process_prompt_async(
                 turn_id=bec_turn_id,
                 default_merchant=session.default_merchant,
                 has_w9_on_file=session.has_w9_on_file,
+                caller_phone=session.caller_phone,
             )
             if parsed_bec is not None:
                 entry_bec, ctx_bec = parsed_bec
@@ -370,14 +399,14 @@ async def _process_prompt_async(
                 bec_verdict_dict = verdict_bec.to_dict()
                 bec_entry_dict = entry_bec.to_dict()
             else:
-                frames = session.handle_message(message)
+                frames = session.handle_message(clean_message)
                 bec_verdict_dict = {
                     "verdict": "REJECT_FRAUD",
                     "risk_score": 65,
                     "findings": [{"code": "BEC_BANK_CHANGE_SIGNAL", "severity": "CRITICAL"}],
                 }
         else:
-            frames = session.handle_message(message)
+            frames = session.handle_message(clean_message)
         latency_ms = round((time.monotonic() - started) * 1000.0, 2)
         sms_dict: dict[str, Any] | None = None
         if session.last_commit_result is not None:
@@ -387,23 +416,39 @@ async def _process_prompt_async(
                 session.last_commit_result,
                 via="voice_prompt",
             )
-        source_label = (
-            "blocked_injection"
-            if is_injection
-            else ("blocked_bec_fraud" if is_bec else "deterministic_intent")
-        )
+        if is_injection:
+            source_label = "blocked_injection"
+        elif is_bec:
+            source_label = "blocked_bec_fraud"
+        elif is_midcall_fix:
+            source_label = "midcall_correction"
+        elif is_query:
+            source_label = "voice_query"
+        elif is_repeat:
+            source_label = "repeat_readback"
+        else:
+            source_label = "deterministic_intent"
         meta: dict[str, Any] = {
             "source": source_label,
             "latency_ms": latency_ms,
             "active_lang": session.active_lang,
+            "pii_redacted": list(pii_labels),
             "sms_receipt": sms_dict,
         }
         if bec_verdict_dict is not None:
             meta["verdict"] = bec_verdict_dict
         if bec_entry_dict is not None:
             meta["entry"] = bec_entry_dict
+        elif is_midcall_fix and session.pending_verdict is not None and session.pending_entry is not None:
+            meta["verdict"] = session.pending_verdict.to_dict()
+            meta["entry"] = session.pending_entry.to_dict()
+        ev_type = (
+            "fraud_blocked"
+            if (is_injection or is_bec)
+            else ("audit_staged" if is_midcall_fix else "voice_turn")
+        )
         await runtime.hub.publish(
-            "fraud_blocked" if (is_injection or is_bec) else "voice_turn",
+            ev_type,
             {
                 "call_sid": session.call_sid,
                 "lang": session.active_lang,
@@ -412,8 +457,9 @@ async def _process_prompt_async(
                 "source": meta["source"],
                 "latency_ms": latency_ms,
                 "blocked": is_injection or is_bec,
-                "verdict": bec_verdict_dict,
-                "entry": bec_entry_dict,
+                "pii_redacted": list(pii_labels),
+                "verdict": meta.get("verdict"),
+                "entry": meta.get("entry"),
                 "snapshot": session.snapshot(),
             },
         )
@@ -551,6 +597,8 @@ def create_app(
         public_base_url=env.get("PUBLIC_BASE_URL", "").strip(),
         vi_tts_provider=vi_prov,
         vi_tts_voice=vi_voice,
+        us_timezone=env.get("US_TIMEZONE", "America/New_York").strip() or "America/New_York",
+        state_code=env.get("US_STATE_CODE", "").strip().upper(),
         ws_ping_interval_s=25,
         max_tts_chars=max_chars,
         turn_timeout_s=llm_cfg.timeout_s,
@@ -606,8 +654,43 @@ def create_app(
         }
 
     @app.get("/api/overview")
-    async def api_overview() -> dict[str, Any]:
-        return runtime.overview_payload()
+    async def api_overview(caller: str = "") -> dict[str, Any]:
+        return runtime.overview_payload(caller_filter=caller)
+
+    @app.get("/api/export/csv")
+    async def api_export_csv(caller: str = "") -> Response:
+        csv_body = runtime.store.export_quickbooks_csv(
+            caller_filter=caller,
+            tz_name=runtime.us_timezone,
+        )
+        return Response(
+            content=csv_body,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="ledgervoice_cpa_export.csv"'},
+        )
+
+    @app.post("/api/entries/{entry_id}/reverse")
+    async def api_reverse_entry(entry_id: int) -> dict[str, Any]:
+        try:
+            rec_id, full_hash, detail = runtime.store.record_credit_memo_reversal(
+                entry_id,
+                reason="Owner 1-tap Credit Memo reversal",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await runtime.hub.publish(
+            "credit_memo_recorded",
+            {"record_id": rec_id, "short_hash": full_hash[:8], **detail},
+        )
+        return {
+            "ok": True,
+            "record_id": rec_id,
+            "entry_hash": full_hash,
+            **detail,
+            "overview": runtime.overview_payload(),
+        }
 
     @app.get("/api/twiml-preview")
     async def api_twiml_preview(request: Request) -> Response:
@@ -619,8 +702,20 @@ def create_app(
             application_reconnect=True,
             vi_tts_provider=runtime.vi_tts_provider,
             vi_tts_voice=runtime.vi_tts_voice,
+            action_url=f"{base_url}/twiml/fallback",
         )
         return Response(content=xml, media_type="application/xml")
+
+    @app.post("/twiml/fallback")
+    async def twilio_voice_fallback() -> Response:
+        fallback_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<Response>\n"
+            "  <Say voice=\"Polly.Joanna\">LedgerVoice AI is temporarily reconnecting. "
+            "Your confirmed SHA-256 ledger entries remain safe. Please call back in a moment.</Say>\n"
+            "</Response>\n"
+        )
+        return Response(content=fallback_xml, media_type="application/xml")
 
     @app.post("/twiml")
     async def twilio_voice_webhook(request: Request) -> Response:
@@ -655,6 +750,7 @@ def create_app(
             application_reconnect=True,
             vi_tts_provider=runtime.vi_tts_provider,
             vi_tts_voice=runtime.vi_tts_voice,
+            action_url=f"{base_url}/twiml/fallback",
         )
         return Response(content=twiml_xml, media_type="application/xml")
 
@@ -900,6 +996,21 @@ def create_app(
                             "digit": str(message.get("digit", "")),
                             "active_lang": session.active_lang,
                             "sms_receipt": sms_dict,
+                            "snapshot": session.snapshot(),
+                        },
+                    )
+                    continue
+
+                if msg_type == "error":
+                    err_frames = session.handle_message(message)
+                    for frame in err_frames:
+                        await websocket.send_json(frame)
+                    await runtime.hub.publish(
+                        "twilio_relay_error",
+                        {
+                            "call_sid": session.call_sid,
+                            "code": str(message.get("code", "") or message.get("errorCode", "")),
+                            "description": str(message.get("description", "") or message.get("message", ""))[:160],
                             "snapshot": session.snapshot(),
                         },
                     )

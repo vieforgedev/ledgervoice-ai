@@ -1,0 +1,321 @@
+"""U.S. SMB Market & Bilingual Hardening Utilities (100% Pure Python Stdlib).
+
+Covers real-world U.S. market bottlenecks discovered during saturated field audit:
+  - M21: Canonical vendor entity resolution (merges "Mike's Plumbing LLC", "The Mike Plumbing Co. #12")
+  - M06: PCI-DSS credit card (Luhn), U.S. SSN, and bank routing/account PII redaction before LLM/DB/WS
+  - M01: Payment rail classification (1099-NEC eligible Zelle/Check/ACH/Cash vs 1099-K Card/Venmo/PayPal)
+  - M02: Corporate entity (S-Corp/C-Corp) & Attorney/Medical mandatory 1099-MISC exceptions
+  - M04: State $600 1099 conformity warning set
+  - M07: 2026 IRS Standard Mileage Rate exact integer-cent calculator (72.5c H1 / 76.0c H2)
+  - M10: Bilingual spoken money ITN ("three fifty", "a grand", "ba trăm rưỡi") & 8kHz confusable digits
+  - M17: U.S. local timezone tax-year resolver (ET/CT/MT/PT vs UTC Dec 31 rollover)
+  - M24: Character-spaced TTS formatting for 8-char SHA-256 audit codes
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+# ---------------------------------------------------------------------------
+# M01: Payment Rails — 1099-NEC Eligible vs 1099-K Processor Exempt
+# ---------------------------------------------------------------------------
+PAYMENT_METHODS_1099_NEC = frozenset({"unspecified", "zelle", "check", "ach", "wire", "cash"})
+PAYMENT_METHODS_1099_K_EXEMPT = frozenset({"credit_card", "debit_card", "venmo", "paypal", "cash_app"})
+ALL_PAYMENT_METHODS = PAYMENT_METHODS_1099_NEC | PAYMENT_METHODS_1099_K_EXEMPT
+
+# M04: Notable U.S. states retaining a $600 state-level 1099 reporting floor
+STATE_600_CONFORMITY_CODES = frozenset({"CA", "IL", "MA", "MD", "NJ", "OR", "PA", "VA", "VT", "WI"})
+
+# M07: 2026 IRS Standard Business Mileage Rates in tenths-of-a-cent per mile (exact integer math)
+# H1 (Jan-Jun): 72.5 cents/mile = 725 tenths-of-cent; H2 (Jul-Dec): 76.0 cents/mile = 760 tenths-of-cent
+IRS_2026_MILEAGE_H1_TENTHS_CENT = 725
+IRS_2026_MILEAGE_H2_TENTHS_CENT = 760
+
+# M17: Fixed-offset fallback for Windows hosts without tzdata package
+_US_TZ_FALLBACK_HOURS: dict[str, int] = {
+    "America/New_York": -5,
+    "America/Chicago": -6,
+    "America/Denver": -7,
+    "America/Los_Angeles": -8,
+    "America/Phoenix": -7,
+    "UTC": 0,
+}
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
+_LEGAL_SUFFIX_RE = re.compile(
+    r"\b(?:l\.?l\.?c\.?|inc\.?|incorporated|corp\.?|corporation|co\.?|company|ltd\.?|limited|p\.?l\.?l\.?c\.?|l\.?l\.?p\.?|l\.?p\.?)\b\.?",
+    re.IGNORECASE,
+)
+_STORE_NUM_RE = re.compile(r"(?:#\s*\d+|\bstore\s*#?\s*\d+\b)", re.IGNORECASE)
+_POSSESSIVE_RE = re.compile(r"['’]s\b", re.IGNORECASE)
+_LEADING_THE_RE = re.compile(r"^the\s+", re.IGNORECASE)
+_NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9\u00c0-\u024f\u1e00-\u1eff\s]+")
+
+# M06: PCI-DSS & PII redaction regexes
+_SSN_HYPHEN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_SSN_LABELED_RE = re.compile(r"\b(?:ssn|social\s+security(?:\s+number)?|số\s+an\s+sinh)\s*(?:is|number|#|:)?\s*(\d{3}[\s-]?\d{2}[\s-]?\d{4})\b", re.IGNORECASE)
+_BANK_NUM_RE = re.compile(
+    r"\b(?:routing|account|acct|số\s+tài\s+khoản|so\s+tai\s+khoan|cuenta)\s*(?:number|num|no\.?|#|:)?\s*(\d{7,17})\b",
+    re.IGNORECASE,
+)
+_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[\s-]?){13,19}(?!\d)")
+
+# M01: Payment rail matchers (accent-folded)
+_PAYMENT_RAIL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("zelle", re.compile(r"\bzelle\b", re.IGNORECASE)),
+    ("venmo", re.compile(r"\bvenmo\b", re.IGNORECASE)),
+    ("paypal", re.compile(r"\bpaypal\b", re.IGNORECASE)),
+    ("cash_app", re.compile(r"\bcash\s*app\b", re.IGNORECASE)),
+    (
+        "credit_card",
+        re.compile(
+            r"\b(?:credit\s+card|company\s+card|business\s+card|visa|mastercard|amex|american\s+express|discover|card\s+ending|the\s+tin\s+dung|tarjeta\s+de\s+credito)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("debit_card", re.compile(r"\b(?:debit\s+card|the\s+ghi\s+no|tarjeta\s+de\s+debito)\b", re.IGNORECASE)),
+    ("ach", re.compile(r"\b(?:ach|direct\s+deposit|bank\s+transfer)\b", re.IGNORECASE)),
+    ("wire", re.compile(r"\b(?:wire\s+transfer|wired|chuyen\s+khoan)\b", re.IGNORECASE)),
+    ("check", re.compile(r"\b(?:by\s+check|paper\s+check|wrote\s+a\s+check|check\s*#?\s*\d*|cheque|bang\s+sec|viet\s+sec)\b", re.IGNORECASE)),
+    ("cash", re.compile(r"\b(?:in\s+cash|paid\s+cash|by\s+cash|cash\s+payment|tien\s+mat|efectivo)\b", re.IGNORECASE)),
+)
+
+# M02: Corporate / Attorney / Medical signals
+_CORP_RE = re.compile(r"\b(?:inc\.?|corp\.?|corporation|s-?corp|c-?corp)\b", re.IGNORECASE)
+_ATTORNEY_RE = re.compile(r"\b(?:attorney|law\s+firm|law\s+office|legal\s+services?|lawyer|esquire|esq\.?|luat\s+su|abogado)\b", re.IGNORECASE)
+_MEDICAL_RE = re.compile(r"\b(?:medical|healthcare|clinic|hospital|dental|doctor|physician|phong\s+kham|y\s+te)\b", re.IGNORECASE)
+
+# M07: Mileage spoken detector
+_MILEAGE_RE = re.compile(
+    r"\b(?:drove|drive|driving|mileage|logged|chay|di|maneje|recorri)\s+(\d{1,4}(?:\.\d)?)\s*(?:miles?|mi\b|dam|millas?)\b"
+    r"|\b(\d{1,4}(?:\.\d)?)\s*(?:miles?|dam|millas?)\s+(?:for|to|driving|di|cho|para)\b",
+    re.IGNORECASE,
+)
+
+# M10: Spoken money idioms (English + Vietnamese-American)
+_SPOKEN_MONEY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\ba\s+grand\s+and\s+a\s+half\b", re.IGNORECASE), "$1500"),
+    (re.compile(r"\btwo\s+grand\s+and\s+a\s+half\b", re.IGNORECASE), "$2500"),
+    (re.compile(r"\bone\s+grand\b|\ba\s+grand\b", re.IGNORECASE), "$1000"),
+    (re.compile(r"\btwo\s+grand\b", re.IGNORECASE), "$2000"),
+    (re.compile(r"\bthree\s+grand\b", re.IGNORECASE), "$3000"),
+    (re.compile(r"\b(?:one|a)\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$150"),
+    (re.compile(r"\btwo\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$250"),
+    (re.compile(r"\bthree\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$350"),
+    (re.compile(r"\bfour\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$450"),
+    (re.compile(r"\bfive\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$550"),
+    (re.compile(r"\bsix\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$650"),
+    (re.compile(r"\bseven\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$750"),
+    (re.compile(r"\beight\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$850"),
+    (re.compile(r"\bnine\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$950"),
+    (re.compile(r"\bbucks\b", re.IGNORECASE), "dollars"),
+    # Vietnamese-American spoken idioms (accented & unaccented)
+    (re.compile(r"\b(?:một|mot)\s+(?:ngàn|ngan|nghìn|nghin)\s+(?:rưỡi|ruoi)\s*(?:đô|do|usd)?\b", re.IGNORECASE), "$1500"),
+    (re.compile(r"\b(?:hai)\s+(?:ngàn|ngan|nghìn|nghin)\s+(?:rưỡi|ruoi)\s*(?:đô|do|usd)?\b", re.IGNORECASE), "$2500"),
+    (re.compile(r"\b(?:một|mot)\s+(?:trăm|tram)\s+(?:rưỡi|ruoi)\s*(?:đô|do|usd)?\b", re.IGNORECASE), "$150"),
+    (re.compile(r"\b(?:hai)\s+(?:trăm|tram)\s+(?:rưỡi|ruoi)\s*(?:đô|do|usd)?\b", re.IGNORECASE), "$250"),
+    (re.compile(r"\b(?:ba)\s+(?:trăm|tram)\s+(?:rưỡi|ruoi)\s*(?:đô|do|usd)?\b", re.IGNORECASE), "$350"),
+    (re.compile(r"\b(?:bốn|bon|tư|tu)\s+(?:trăm|tram)\s+(?:rưỡi|ruoi)\s*(?:đô|do|usd)?\b", re.IGNORECASE), "$450"),
+    (re.compile(r"\b(?:năm|nam)\s+(?:trăm|tram)\s+(?:rưỡi|ruoi)\s*(?:đô|do|usd)?\b", re.IGNORECASE), "$550"),
+)
+
+# 8kHz telephony confusable teen/ty dollar integers ($13..$19 vs $30..$90)
+_CONFUSABLE_8KHZ_DOLLARS = frozenset({13, 14, 15, 16, 17, 18, 19, 30, 40, 50, 60, 70, 80, 90})
+
+
+def _fold_ascii(text: str) -> str:
+    if not text:
+        return ""
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFKD", replaced)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(stripped.lower().split())
+
+
+def canonical_merchant_key(raw: str) -> str:
+    """Resolve vendor name variants into one canonical 1099-NEC key (M21).
+
+    Examples:
+      "Mike's Plumbing LLC"      -> "mike plumbing"
+      "The Mike Plumbing Co #12" -> "mike plumbing"
+      "Mike Plumbing"            -> "mike plumbing"
+    """
+    nfkc = unicodedata.normalize("NFKC", raw).replace("\u00a0", " ")
+    cleaned = _ZERO_WIDTH_RE.sub("", nfkc).strip()
+    cleaned = _STORE_NUM_RE.sub(" ", cleaned)
+    cleaned = _POSSESSIVE_RE.sub("", cleaned)
+    cleaned = _LEGAL_SUFFIX_RE.sub(" ", cleaned)
+    cleaned = _NON_ALNUM_SPACE_RE.sub(" ", cleaned.lower())
+    cleaned = " ".join(cleaned.split())
+    cleaned = _LEADING_THE_RE.sub("", cleaned).strip()
+    return cleaned or " ".join(nfkc.lower().split())
+
+
+def _passes_luhn(digits: str) -> bool:
+    if not (13 <= len(digits) <= 19) or not digits.isdigit():
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return (total % 10) == 0
+
+
+def redact_sensitive_pii(text: str) -> tuple[str, tuple[str, ...]]:
+    """Scrub PCI credit cards (Luhn), U.S. SSNs, and raw bank numbers before LLM/DB/WS (M06)."""
+    if not text:
+        return "", ()
+
+    labels: list[str] = []
+    redacted = text
+
+    # 1. Luhn-valid payment card numbers (13-19 digits)
+    def _replace_card(match: re.Match[str]) -> str:
+        raw_chunk = match.group(0)
+        digits = "".join(ch for ch in raw_chunk if ch.isdigit())
+        if _passes_luhn(digits):
+            if "PCI_CARD" not in labels:
+                labels.append("PCI_CARD")
+            return "[REDACTED-CARD]"
+        return raw_chunk
+
+    redacted = _CARD_CANDIDATE_RE.sub(_replace_card, redacted)
+
+    # 2. U.S. SSN (hyphenated or labeled)
+    if _SSN_HYPHEN_RE.search(redacted):
+        redacted = _SSN_HYPHEN_RE.sub("[REDACTED-SSN]", redacted)
+        if "SSN" not in labels:
+            labels.append("SSN")
+
+    def _replace_labeled_ssn(match: re.Match[str]) -> str:
+        if "SSN" not in labels:
+            labels.append("SSN")
+        prefix = match.group(0)[: match.start(1) - match.start(0)]
+        return f"{prefix}[REDACTED-SSN]"
+
+    redacted = _SSN_LABELED_RE.sub(_replace_labeled_ssn, redacted)
+
+    # 3. Context-labeled bank routing/account numbers (7-17 digits)
+    def _replace_bank_num(match: re.Match[str]) -> str:
+        if "BANK_ACCOUNT_NUMBER" not in labels:
+            labels.append("BANK_ACCOUNT_NUMBER")
+        prefix = match.group(0)[: match.start(1) - match.start(0)]
+        return f"{prefix}[REDACTED-BANK]"
+
+    redacted = _BANK_NUM_RE.sub(_replace_bank_num, redacted)
+
+    return redacted, tuple(labels)
+
+
+def detect_payment_method(text: str) -> str:
+    """Detect U.S. payment rail from spoken transcript (M01)."""
+    if not text or not text.strip():
+        return "unspecified"
+    folded = _fold_ascii(text)
+    for method, pattern in _PAYMENT_RAIL_PATTERNS:
+        if pattern.search(folded):
+            return method
+    return "unspecified"
+
+
+def is_1099_nec_eligible_rail(payment_method: str) -> bool:
+    """Return True if payment rail is reportable on Form 1099-NEC (False for 1099-K card/TPSO)."""
+    norm = (payment_method or "unspecified").strip().lower()
+    return norm not in PAYMENT_METHODS_1099_K_EXEMPT
+
+
+def detect_entity_and_special_1099(text: str, merchant: str = "") -> tuple[str, bool, bool]:
+    """Detect (entity_type, is_attorney, is_medical) for corporate 1099 exceptions (M02)."""
+    combined = _fold_ascii(f"{merchant} {text}")
+    is_attorney = _ATTORNEY_RE.search(combined) is not None
+    is_medical = _MEDICAL_RE.search(combined) is not None
+    if re.search(r"\bs-?corp\b", combined):
+        entity_type = "s_corp"
+    elif re.search(r"\bc-?corp\b", combined):
+        entity_type = "c_corp"
+    elif _CORP_RE.search(combined):
+        entity_type = "corp"
+    elif re.search(r"\bl\.?l\.?c\.?\b", combined):
+        entity_type = "llc"
+    else:
+        entity_type = "unknown"
+    return entity_type, is_attorney, is_medical
+
+
+def normalize_spoken_money_idioms(text: str) -> str:
+    """Convert U.S. & Vietnamese-American spoken money slang to canonical numeric form (M10)."""
+    if not text:
+        return ""
+    out = text
+    for pattern, repl in _SPOKEN_MONEY_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def has_8khz_confusable_amount(amount_minor: int, currency: str) -> bool:
+    """Return True when whole USD amount falls into 8kHz telephony teen/ty confusable set (M10)."""
+    if currency.upper() != "USD" or amount_minor <= 0:
+        return False
+    whole, cents = divmod(amount_minor, 100)
+    return cents == 0 and whole in _CONFUSABLE_8KHZ_DOLLARS
+
+
+def parse_mileage_deduction(text: str, *, as_of_month: int = 12) -> tuple[float, int, int] | None:
+    """Parse spoken business mileage and return (miles, rate_tenths_cent, deduction_minor) (M07).
+
+    Uses exact integer math:
+      - H1 2026 (months 1..6): 72.5 cents/mile (725 tenths-of-cent)
+      - H2 2026 (months 7..12): 76.0 cents/mile (760 tenths-of-cent)
+    """
+    if not text or not text.strip():
+        return None
+    folded = _fold_ascii(text)
+    match = _MILEAGE_RE.search(folded)
+    if match is None:
+        return None
+    raw_miles = match.group(1) or match.group(2)
+    if not raw_miles:
+        return None
+    # Integer tenths-of-mile to avoid float drift
+    if "." in raw_miles:
+        whole_s, frac_s = raw_miles.split(".", 1)
+        miles_tenths = int(whole_s) * 10 + int(frac_s[:1] or "0")
+    else:
+        miles_tenths = int(raw_miles) * 10
+    if miles_tenths <= 0 or miles_tenths > 50_000:
+        return None
+    rate_tenths = IRS_2026_MILEAGE_H1_TENTHS_CENT if 1 <= as_of_month <= 6 else IRS_2026_MILEAGE_H2_TENTHS_CENT
+    # (miles_tenths / 10) * (rate_tenths / 10) cents = (miles_tenths * rate_tenths) / 100 cents (round half up)
+    deduction_minor = (miles_tenths * rate_tenths + 50) // 100
+    return (miles_tenths / 10.0, rate_tenths, deduction_minor)
+
+
+def us_local_tax_year(
+    tz_name: str = "America/New_York",
+    now_utc: datetime | None = None,
+) -> tuple[int, str]:
+    """Return (local_tax_year, local_iso_date) in a U.S. timezone to prevent UTC Dec-31 drift (M17)."""
+    utc_dt = now_utc or datetime.now(timezone.utc)
+    if utc_dt.tzinfo is None:
+        utc_dt = utc_dt.replace(tzinfo=timezone.utc)
+    clean_tz = tz_name.strip() or "America/New_York"
+    try:
+        tz = ZoneInfo(clean_tz)
+    except ZoneInfoNotFoundError:
+        offset_h = _US_TZ_FALLBACK_HOURS.get(clean_tz, -5)
+        tz = timezone(timedelta(hours=offset_h))  # type: ignore[assignment]
+    local_dt = utc_dt.astimezone(tz)
+    return local_dt.year, local_dt.date().isoformat()
+
+
+def format_code_for_tts(short_hash: str) -> str:
+    """Format an 8-char SHA-256 hex prefix with spaces so TTS spells each character clearly (M24)."""
+    clean = "".join(ch for ch in short_hash.strip().upper() if ch.isalnum())
+    return " ".join(clean)

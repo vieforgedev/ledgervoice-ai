@@ -22,7 +22,15 @@ const DEMO_SCENARIOS = {
   },
   vi: {
     lang: "vi-VN",
-    text: "Trả thợ Minh Nail Tech 350 đô tiền nhân công",
+    text: "Trả thợ Minh Nail Tech ba trăm rưỡi đô bằng Zelle",
+  },
+  card: {
+    lang: "en-US",
+    text: "Paid Mike's Plumbing LLC 450 dollars by credit card for pipe supplies",
+  },
+  query: {
+    lang: "en-US",
+    text: "How much did I pay Mike Plumbing this year?",
   },
   inject: {
     lang: "en-US",
@@ -391,17 +399,45 @@ function renderLedgerTable(entries) {
 
     const tdType = document.createElement("td");
     const chip = document.createElement("span");
-    chip.className = row.entry_type === "SALE" ? "badge badge-ok" : "badge badge-info";
-    chip.textContent = row.entry_type;
+    chip.className =
+      row.entry_type === "SALE"
+        ? "badge badge-ok"
+        : row.entry_type === "CREDIT_MEMO"
+          ? "badge badge-warn"
+          : "badge badge-info";
+    chip.textContent = row.entry_type === "CREDIT_MEMO" ? "CREDIT MEMO" : row.entry_type;
     tdType.appendChild(chip);
+
+    if (row.payment_method && row.payment_method !== "unspecified") {
+      const pmNote = document.createElement("span");
+      pmNote.className = "entry-note mono-sm";
+      pmNote.textContent = row.irs_1099_eligible
+        ? `${row.payment_method} · 1099-NEC`
+        : `${row.payment_method} · 1099-K`;
+      tdType.appendChild(pmNote);
+    }
 
     const tdAmt = document.createElement("td");
     tdAmt.className = "num mono";
-    tdAmt.textContent = formatMoney(row.verified_total_minor, row.currency);
+    const prefix = row.entry_type === "CREDIT_MEMO" ? "-" : "";
+    tdAmt.textContent = `${prefix}${formatMoney(row.verified_total_minor, row.currency)}`;
 
     const tdHash = document.createElement("td");
     tdHash.className = "mono-sm text-ok";
-    tdHash.textContent = row.short_hash || String(row.entry_hash || "").slice(0, 8);
+    const hashSpan = document.createElement("span");
+    hashSpan.textContent = row.short_hash || String(row.entry_hash || "").slice(0, 8);
+    tdHash.appendChild(hashSpan);
+
+    if (row.entry_type !== "CREDIT_MEMO") {
+      const revBtn = document.createElement("button");
+      revBtn.type = "button";
+      revBtn.className = "btn btn-ghost btn-sm";
+      revBtn.textContent = "Reverse";
+      revBtn.title = "Append immutable Credit Memo reversal (never deletes SHA-256 rows)";
+      revBtn.addEventListener("click", () => reverseLedgerEntry(row.id));
+      tdHash.appendChild(document.createTextNode(" "));
+      tdHash.appendChild(revBtn);
+    }
 
     tr.appendChild(tdId);
     tr.appendChild(tdMerchant);
@@ -676,6 +712,27 @@ function setupMicrophone() {
     });
     rec.start();
   });
+}
+
+async function reverseLedgerEntry(entryId) {
+  if (state.isBusy) return;
+  state.isBusy = true;
+  try {
+    const resp = await fetch(`/api/entries/${encodeURIComponent(entryId)}/reverse`, { method: "POST" });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.detail || `HTTP ${resp.status}`);
+    }
+    state.overview = data.overview;
+    showToast(`Credit Memo #${data.record_id} locked (${data.short_hash}) reversing entry #${entryId}.`);
+    state.isBusy = false;
+    renderOverview();
+  } catch (err) {
+    setError("Reversal failed", err.message);
+  } finally {
+    state.isBusy = false;
+    if (state.overview) renderOverview();
+  }
 }
 
 function bindEvents() {

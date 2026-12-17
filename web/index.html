@@ -191,6 +191,8 @@
             <button type="button" class="chip-btn chip-danger" data-scenario="bec">BEC Fraud + Math Error (EN)</button>
             <button type="button" class="chip-btn" data-scenario="es">Subcontractor (ES)</button>
             <button type="button" class="chip-btn" data-scenario="vi">Nail Salon Tech (VI)</button>
+            <button type="button" class="chip-btn" data-scenario="card">Card 1099-K Exempt</button>
+            <button type="button" class="chip-btn" data-scenario="query">Voice Query (Mike YTD)</button>
             <button type="button" class="chip-btn chip-warn" data-scenario="inject">Prompt Injection Test</button>
           </div>
 
@@ -225,6 +227,7 @@
           <div class="dtmf-bar" aria-label="Twilio DTMF and barge-in controls">
             <button type="button" class="btn btn-ghost btn-sm dtmf-btn" data-digit="1">DTMF 1 &middot; Confirm</button>
             <button type="button" class="btn btn-ghost btn-sm dtmf-btn" data-digit="2">DTMF 2 &middot; Cancel</button>
+            <button type="button" class="btn btn-ghost btn-sm dtmf-btn" data-digit="0">DTMF 0 &middot; Repeat</button>
             <button type="button" class="btn btn-ghost btn-sm dtmf-btn" data-digit="3">DTMF 3 &middot; vi-VN</button>
             <button type="button" class="btn btn-ghost btn-sm dtmf-btn" data-digit="4">DTMF 4 &middot; es-US</button>
             <button id="interrupt-btn" type="button" class="btn btn-ghost btn-sm">Barge-In Interrupt</button>
@@ -257,9 +260,12 @@
           <div class="card-head">
             <div>
               <h2 id="ledger-heading">Tamper-Evident SHA-256 Ledger</h2>
-              <p class="card-sub">SQLite WAL &middot; UNIQUE(call_sid, turn_id) idempotency</p>
+              <p class="card-sub">SQLite WAL &middot; Immutable Credit Memos &middot; QuickBooks/CPA CSV</p>
             </div>
-            <span id="ledger-count-badge" class="badge badge-ok">0 locked</span>
+            <div class="status-pills">
+              <a id="export-csv-btn" href="/api/export/csv" download="ledgervoice_cpa_export.csv" class="btn btn-ghost btn-sm">Export CPA CSV</a>
+              <span id="ledger-count-badge" class="badge badge-ok">0 locked</span>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="ledger-table">

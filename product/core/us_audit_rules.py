@@ -22,6 +22,16 @@ from product.core.models import (
     format_money_for_speech,
     has_homoglyph_or_invisible_spoofing,
 )
+from product.core.us_market_utils import (
+    STATE_600_CONFORMITY_CODES,
+    detect_entity_and_special_1099,
+    detect_payment_method,
+    has_8khz_confusable_amount,
+    is_1099_nec_eligible_rail,
+    normalize_spoken_money_idioms,
+    parse_mileage_deduction,
+    redact_sensitive_pii,
+)
 from product.core.voice_policy import (
     DEFAULT_MAX_TTS_CHARS,
     detect_voice_prompt_injection,
@@ -93,7 +103,11 @@ _SCHEDULE_C_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
     (
         "Car & Truck / Fuel (Line 9)",
-        ("fuel", "diesel", "gas", "mileage", "toll", "oil change", "tire", "gasolina", "xăng", "dầu"),
+        (
+            "fuel", "diesel", "gas", "mileage", "miles", "toll", "oil change", "tire",
+            "def", "ifta", "scale ticket", "truck wash", "pilot", "love's",
+            "gasolina", "millas", "xăng", "dầu",
+        ),
     ),
     (
         "Supplies & Materials (Line 22)",
@@ -166,6 +180,8 @@ class USContext:
     vendor_historical_totals_minor: tuple[int, ...] = ()
     raw_transcript: str = ""
     tax_year: int = 2026
+    state_code: str = ""
+    entity_type: str = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,63 +348,184 @@ def audit_voice_entry(
             )
 
     # 7. OBBBA IRS Form 1099-NEC subcontractor tracking (2026: $2,000 | 2027: $2,100)
+    #    Respects M01 (1099-K card/TPSO exempt), M02 (Corp exempt except Attorney/Medical),
+    #    M03 (24% backup withholding), M04 (state $600 conformity), and M08 (cash labor warning).
     active_tax_year = int(ctx.tax_year)
     threshold_minor = get_1099_nec_threshold_minor(active_tax_year)
     threshold_dollars = threshold_minor // 100
     projected_1099 = 0
     w9_required = False
+    pay_method = (entry.payment_method or "unspecified").strip().lower()
+    inferred_entity, is_attorney, is_medical = detect_entity_and_special_1099(
+        f"{entry.notes} {ctx.raw_transcript}",
+        entry.merchant,
+    )
+    eff_entity = ctx.entity_type if ctx.entity_type != "unknown" else inferred_entity
+    is_corp_exempt = eff_entity in {"s_corp", "c_corp", "corp"} and not (is_attorney or is_medical)
+
     if entry.currency.upper() == "USD" and ctx.is_subcontractor_payout and entry.entry_type.upper() == "EXPENSE":
-        projected_1099 = max(0, ctx.prior_subcontractor_ytd_minor) + computed_total
-        if projected_1099 >= threshold_minor:
-            if not ctx.has_w9_on_file:
-                w9_required = True
+        if not is_1099_nec_eligible_rail(pay_method):
+            findings.append(
+                AuditFinding(
+                    code="PAYMENT_1099_K_RAIL_EXEMPT",
+                    severity="INFO",
+                    risk_delta=0,
+                    field="payment_method",
+                    message=(
+                        f"Paid via {pay_method} (reported by processor on Form 1099-K). "
+                        "Excluded from 1099-NEC YTD to prevent IRS double-reporting."
+                    ),
+                )
+            )
+        elif is_corp_exempt:
+            findings.append(
+                AuditFinding(
+                    code="CORP_1099_EXEMPT_VERIFY_W9",
+                    severity="INFO",
+                    risk_delta=0,
+                    field="entity_type",
+                    message=(
+                        f"{entry.merchant} appears incorporated ({eff_entity}); generally 1099-NEC exempt "
+                        "except legal/medical — keep signed Form W-9 Part 2 on file."
+                    ),
+                )
+            )
+        else:
+            if is_attorney or is_medical:
+                box_label = "Box 10 (Legal)" if is_attorney else "Box 6 (Medical)"
                 findings.append(
                     AuditFinding(
-                        code="IRS_1099_NEC_EXCEEDED_NO_W9",
+                        code="IRS_1099_MISC_ATTORNEY_MEDICAL",
+                        severity="INFO",
+                        risk_delta=0,
+                        field="entity_type",
+                        message=f"Mandatory Form 1099-MISC {box_label} applies even if vendor is incorporated.",
+                    )
+                )
+            if pay_method == "cash" and computed_total >= 50_000:
+                findings.append(
+                    AuditFinding(
+                        code="CASH_LABOR_SUBSTANTIATION_RISK",
                         severity="WARNING",
-                        risk_delta=20,
-                        field="subcontractor_ytd",
+                        risk_delta=10,
+                        field="payment_method",
                         message=(
-                            f"{active_tax_year} IRS 1099-NEC alert: YTD payouts to {entry.merchant} reach "
-                            f"{format_money_for_speech(projected_1099, 'USD')} (>= ${threshold_dollars:,}) "
-                            "without Form W-9 on file"
+                            "Cash subcontractor payment >= $500: obtain signed paper receipt and Form W-9 "
+                            "to survive IRS Schedule C substantiation review."
                         ),
                     )
                 )
-            else:
+            projected_1099 = max(0, ctx.prior_subcontractor_ytd_minor) + computed_total
+            if projected_1099 >= threshold_minor:
+                if not ctx.has_w9_on_file:
+                    w9_required = True
+                    findings.append(
+                        AuditFinding(
+                            code="IRS_1099_NEC_EXCEEDED_NO_W9",
+                            severity="WARNING",
+                            risk_delta=20,
+                            field="subcontractor_ytd",
+                            message=(
+                                f"{active_tax_year} IRS 1099-NEC alert: YTD payouts to {entry.merchant} reach "
+                                f"{format_money_for_speech(projected_1099, 'USD')} (>= ${threshold_dollars:,}) "
+                                "without Form W-9 on file (24% Form 945 backup withholding risk if TIN missing)."
+                            ),
+                        )
+                    )
+                else:
+                    findings.append(
+                        AuditFinding(
+                            code="IRS_1099_NEC_THRESHOLD_REACHED",
+                            severity="INFO",
+                            risk_delta=5,
+                            field="subcontractor_ytd",
+                            message=(
+                                f"{active_tax_year} IRS 1099-NEC threshold reached "
+                                f"({format_money_for_speech(projected_1099, 'USD')}); W-9 already on file"
+                            ),
+                        )
+                    )
+            elif projected_1099 * 100 >= threshold_minor * IRS_1099_APPROACHING_PCT:
+                pct = (projected_1099 * 100) // threshold_minor
+                w9_required = not ctx.has_w9_on_file
                 findings.append(
                     AuditFinding(
-                        code="IRS_1099_NEC_THRESHOLD_REACHED",
+                        code="IRS_1099_NEC_APPROACHING",
                         severity="INFO",
                         risk_delta=5,
                         field="subcontractor_ytd",
                         message=(
-                            f"{active_tax_year} IRS 1099-NEC threshold reached "
-                            f"({format_money_for_speech(projected_1099, 'USD')}); W-9 already on file"
+                            f"YTD payouts to {entry.merchant} hit {pct}% of the {active_tax_year} "
+                            f"${threshold_dollars:,} IRS 1099-NEC threshold. {IRS_TAXABLE_INCOME_REMINDER}"
                         ),
                     )
                 )
-        elif projected_1099 * 100 >= threshold_minor * IRS_1099_APPROACHING_PCT:
-            pct = (projected_1099 * 100) // threshold_minor
-            w9_required = not ctx.has_w9_on_file
-            findings.append(
-                AuditFinding(
-                    code="IRS_1099_NEC_APPROACHING",
-                    severity="INFO",
-                    risk_delta=5,
-                    field="subcontractor_ytd",
-                    message=(
-                        f"YTD payouts to {entry.merchant} hit {pct}% of the {active_tax_year} "
-                        f"${threshold_dollars:,} IRS 1099-NEC threshold. {IRS_TAXABLE_INCOME_REMINDER}"
-                    ),
+            elif projected_1099 >= 60_000 and ctx.state_code.strip().upper() in STATE_600_CONFORMITY_CODES:
+                st = ctx.state_code.strip().upper()
+                findings.append(
+                    AuditFinding(
+                        code="STATE_1099_600_CONFORMITY_NOTE",
+                        severity="INFO",
+                        risk_delta=0,
+                        field="state_code",
+                        message=(
+                            f"State {st} note: YTD {format_money_for_speech(projected_1099, 'USD')} crosses "
+                            "the $600 state-level 1099 floor even though federal OBBBA threshold is $2,000."
+                        ),
+                    )
                 )
-            )
 
-    # 8. IRS Schedule C category & quarterly tax reserve estimate
+    # 8. IRS Schedule C category, IRC §274(d) substantiation & quarterly tax reserve estimate
     category_blob = " ".join([entry.merchant, entry.notes, *(it.description for it in entry.items)])
-    schedule_c = "Gross Receipts / Sales (Line 1)" if entry.entry_type.upper() == "SALE" else classify_schedule_c(category_blob)
+    if entry.entry_type.upper() == "CREDIT_MEMO":
+        schedule_c = "Credit Memo / Reversal"
+    elif entry.entry_type.upper() == "SALE":
+        schedule_c = "Gross Receipts / Sales (Line 1)"
+    else:
+        schedule_c = classify_schedule_c(category_blob)
+
+    if "Meals 50%" in schedule_c and not entry.business_purpose.strip():
+        findings.append(
+            AuditFinding(
+                code="IRC_274_PURPOSE_RECOMMENDED",
+                severity="INFO",
+                risk_delta=0,
+                field="business_purpose",
+                message=(
+                    "IRC Section 274(d): note who attended and business purpose to keep this 50% meal deduction audit-proof."
+                ),
+            )
+        )
+    if entry.tip_minor > 0:
+        findings.append(
+            AuditFinding(
+                code="TIP_PAYABLE_SEPARATED",
+                severity="INFO",
+                risk_delta=0,
+                field="tip_minor",
+                message=(
+                    f"Staff tips ({format_money_for_speech(entry.tip_minor, entry.currency)}) routed to "
+                    "Tip Payable liability — excluded from gross shop revenue."
+                ),
+            )
+        )
+    if entry.retainage_minor > 0:
+        findings.append(
+            AuditFinding(
+                code="RETAINAGE_RECEIVABLE_TRACKED",
+                severity="INFO",
+                risk_delta=0,
+                field="retainage_minor",
+                message=(
+                    f"Retainage ({format_money_for_speech(entry.retainage_minor, entry.currency)}) "
+                    "tracked under Retainage Receivable until final sign-off."
+                ),
+            )
+        )
+
+    taxable_sale_base = max(0, computed_total - entry.tip_minor)
     tax_reserve = (
-        compute_tax_minor(computed_total, ESTIMATED_QUARTERLY_TAX_BPS)
+        compute_tax_minor(taxable_sale_base, ESTIMATED_QUARTERLY_TAX_BPS)
         if entry.entry_type.upper() == "SALE"
         else 0
     )
@@ -508,12 +645,29 @@ def build_atc_readback(
                 "vi-VN": f"Cảnh báo IRS {verdict.tax_year} 1099-NEC: đạt {pct}% ngưỡng {lim_dollars:,} đô (mốc 85%), chuẩn bị mẫu W-9.",
             }[norm_lang]
         )
+    if "PAYMENT_1099_K_RAIL_EXEMPT" in codes:
+        alerts.append(
+            {
+                "en-US": "1099-K rail, excluded from 1099-NEC.",
+                "es-US": "Pago 1099-K, excluido del 1099-NEC.",
+                "vi-VN": "Thanh toán kênh 1099-K, không cộng trùng 1099-NEC.",
+            }[norm_lang]
+        )
     if "VENDOR_PRICE_SPIKE" in codes:
         alerts.append(
             {
                 "en-US": "Price is over 30 percent above normal.",
                 "es-US": "Precio más de 30 por ciento sobre lo normal.",
                 "vi-VN": "Giá cao hơn 30 phần trăm so với mức thường.",
+            }[norm_lang]
+        )
+    if has_8khz_confusable_amount(verdict.computed_total_minor, entry.currency):
+        digits_spelled = " ".join(str(verdict.computed_total_minor // 100))
+        alerts.append(
+            {
+                "en-US": f"Digits {digits_spelled}.",
+                "es-US": f"Dígitos {digits_spelled}.",
+                "vi-VN": f"Số {digits_spelled}.",
             }[norm_lang]
         )
 
@@ -556,6 +710,11 @@ _MERCHANT_AFTER_VERB_RE = re.compile(
 )
 
 
+_TIP_RE = re.compile(r"\b(?:plus|with|and|gồm|cộng|con)?\s*\$?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:dollars?|đô|dólares?)?\s*(?:in\s+|for\s+)?(?:tips?|tiền\s+tip|propina)\b|\b(?:tips?|tiền\s+tip|propina)\s*(?:of\s+|là\s+)?\$?(\d[\d,]*(?:\.\d{1,2})?)\b", re.IGNORECASE)
+_RETAINAGE_RE = re.compile(r"\b(?:retainage|withheld|giữ\s+lại)\s*(?:of\s+|là\s+)?\$?(\d[\d,]*(?:\.\d{1,2})?)\b", re.IGNORECASE)
+_PURPOSE_RE = re.compile(r"\b(?:for|with|about|với|để|para)\s+([A-Za-zÀ-ỹ0-9 ,'-]{4,60})$", re.IGNORECASE)
+
+
 def parse_spoken_entry_deterministic(
     transcript: str,
     *,
@@ -563,12 +722,54 @@ def parse_spoken_entry_deterministic(
     turn_id: str,
     default_merchant: str = "Harbor Bean Coffee Roasters",
     has_w9_on_file: bool = False,
+    tax_year: int = 2026,
+    as_of_month: int = 12,
+    caller_phone: str = "",
 ) -> tuple[VoiceLedgerEntry, USContext] | None:
-    """Deterministic trilingual parser (en/es/vi) for offline & fallback voice turns."""
-    text = " ".join(transcript.strip().split())
-    if not text:
+    """Deterministic trilingual parser (en/es/vi) with PCI scrub, ITN idioms, mileage & payment rails."""
+    raw_clean = " ".join(transcript.strip().split())
+    if not raw_clean:
         return None
+    scrubbed, _ = redact_sensitive_pii(raw_clean)
+    text = normalize_spoken_money_idioms(scrubbed)
     low = text.lower()
+
+    payment_method = detect_payment_method(text)
+    purpose_m = _PURPOSE_RE.search(text)
+    business_purpose = purpose_m.group(1).strip(" .,") if purpose_m else ""
+
+    # Special fast-path: 2026 IRS Standard Mileage Deduction ("drove 120 miles for client site")
+    mileage = parse_mileage_deduction(text, as_of_month=as_of_month)
+    if mileage is not None and "$" not in text and not any(tok in low for tok in ("dollar", "đô", "dólar", "đồng", "vnd")):
+        miles, rate_tenths, deduction_minor = mileage
+        rate_cents_str = f"{rate_tenths / 10:.1f}c/mi"
+        item = VoiceLineItem(
+            description=f"Business mileage {miles:g} mi @ {rate_cents_str}",
+            quantity=1,
+            unit_price_minor=deduction_minor,
+            claimed_line_total_minor=deduction_minor,
+        )
+        entry = VoiceLedgerEntry(
+            call_sid=call_sid,
+            turn_id=turn_id,
+            merchant="IRS Mileage Log",
+            entry_type="EXPENSE",
+            currency="USD",
+            items=(item,),
+            claimed_total_minor=deduction_minor,
+            tax_rate_bps=0,
+            notes=text[:180],
+            payment_method="unspecified",
+            business_purpose=business_purpose or f"{miles:g} business miles",
+            caller_phone=caller_phone,
+        )
+        ctx = USContext(
+            is_subcontractor_payout=False,
+            has_w9_on_file=has_w9_on_file,
+            raw_transcript=text,
+            tax_year=tax_year,
+        )
+        return entry, ctx
 
     currency = "VND" if any(tok in low for tok in ("đồng", "vnd", "nghìn")) else "USD"
     is_sale = any(h in low for h in _SALE_HINTS) and not any(
@@ -576,6 +777,18 @@ def parse_spoken_entry_deterministic(
     )
     entry_type = "SALE" if is_sale else "EXPENSE"
     is_subcontractor = (entry_type == "EXPENSE") and has_subcontractor_signal(text)
+
+    tip_minor = 0
+    tip_m = _TIP_RE.search(text)
+    if tip_m:
+        raw_tip = tip_m.group(1) or tip_m.group(2)
+        if raw_tip:
+            tip_minor = _parse_number_to_minor(raw_tip, currency)
+
+    retainage_minor = 0
+    ret_m = _RETAINAGE_RE.search(text)
+    if ret_m and ret_m.group(1):
+        retainage_minor = _parse_number_to_minor(ret_m.group(1), currency)
 
     merchant = default_merchant
     m_merch = _MERCHANT_AFTER_VERB_RE.search(text)
@@ -624,10 +837,16 @@ def parse_spoken_entry_deterministic(
         claimed_total_minor=claimed_minor,
         tax_rate_bps=0,
         notes=text[:180],
+        payment_method=payment_method,
+        business_purpose=business_purpose,
+        tip_minor=min(tip_minor, claimed_minor),
+        retainage_minor=retainage_minor,
+        caller_phone=caller_phone,
     )
     ctx = USContext(
         is_subcontractor_payout=is_subcontractor,
         has_w9_on_file=has_w9_on_file,
         raw_transcript=text,
+        tax_year=tax_year,
     )
     return entry, ctx

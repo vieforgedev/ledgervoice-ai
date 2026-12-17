@@ -19,7 +19,9 @@ services:
       - key: LEDGERVOICE_SEED_SYNTHETIC_DEMO
         value: "1"
       - key: LEDGERVOICE_SMS_ENABLED
-        value: "1"
+        value: "0"
+      - key: US_TIMEZONE
+        value: America/New_York
       - key: LLM_PROVIDER
         value: auto
       - key: GEMINI_THINKING_BUDGET

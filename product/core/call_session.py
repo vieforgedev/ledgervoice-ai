@@ -11,7 +11,9 @@ Guarantees:
 from __future__ import annotations
 
 import contextlib
+import csv
 import hashlib
+import io
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -19,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 from product.core.models import VoiceLedgerEntry, VoiceLineItem
+from product.core.us_market_utils import (
+    canonical_merchant_key,
+    is_1099_nec_eligible_rail,
+    us_local_tax_year,
+)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS ledger_entries (
@@ -233,18 +240,36 @@ class CallLedgerStore:
         currency: str = "USD",
         entry_type: str = "EXPENSE",
     ) -> int:
-        """Sum confirmed totals for one vendor/subcontractor (for IRS 1099-NEC tracking)."""
+        """Sum confirmed 1099-NEC-eligible totals for one canonical vendor (subtracts Credit Memos)."""
+        key = canonical_merchant_key(normalized_merchant)
+        cur = currency.upper()
+        etype = entry_type.upper()
         with contextlib.closing(self._connect()) as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """
-                SELECT COALESCE(SUM(verified_total_minor), 0) AS total
+                SELECT entry_type, verified_total_minor, payload_json
                 FROM ledger_entries
-                WHERE normalized_merchant = ? AND currency = ? AND entry_type = ?
+                WHERE normalized_merchant = ? AND currency = ?
+                  AND entry_type IN (?, 'CREDIT_MEMO')
                   AND confirmation_status = 'CONFIRMED'
                 """,
-                (normalized_merchant.strip().lower(), currency.upper(), entry_type.upper()),
-            ).fetchone()
-            return int(row["total"]) if row is not None else 0
+                (key, cur, etype),
+            ).fetchall()
+        total = 0
+        for row in rows:
+            try:
+                payload = json.loads(str(row["payload_json"]))
+            except ValueError:
+                payload = {}
+            pm = str(payload.get("payment_method", "unspecified"))
+            if etype == "EXPENSE" and not is_1099_nec_eligible_rail(pm):
+                continue
+            amt = int(row["verified_total_minor"])
+            if str(row["entry_type"]).upper() == "CREDIT_MEMO":
+                total -= amt
+            else:
+                total += amt
+        return max(0, total)
 
     def merchant_historical_totals_minor(
         self,
@@ -253,14 +278,17 @@ class CallLedgerStore:
         limit: int = 20,
     ) -> tuple[int, ...]:
         """Return recent confirmed verified totals for price-spike anomaly checks."""
+        key = canonical_merchant_key(normalized_merchant)
         with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT verified_total_minor FROM ledger_entries
-                WHERE normalized_merchant = ? AND currency = ? AND confirmation_status = 'CONFIRMED'
+                WHERE normalized_merchant = ? AND currency = ?
+                  AND entry_type IN ('EXPENSE', 'SALE')
+                  AND confirmation_status = 'CONFIRMED'
                 ORDER BY id DESC LIMIT ?
                 """,
-                (normalized_merchant.strip().lower(), currency.upper(), max(1, limit)),
+                (key, currency.upper(), max(1, limit)),
             ).fetchall()
             return tuple(int(r["verified_total_minor"]) for r in rows)
 
@@ -278,7 +306,12 @@ class CallLedgerStore:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM ledger_entries").fetchone()
             return int(row["cnt"]) if row is not None else 0
 
-    def list_recent_entries(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_recent_entries(
+        self,
+        limit: int = 50,
+        *,
+        caller_filter: str = "",
+    ) -> list[dict[str, Any]]:
         """Return newest ledger entries with parsed metadata for the live dashboard."""
         bounded = max(1, min(200, int(limit)))
         with contextlib.closing(self._connect()) as conn:
@@ -295,17 +328,23 @@ class CallLedgerStore:
                 (bounded,),
             ).fetchall()
 
+        filt = caller_filter.strip().lower()
         results: list[dict[str, Any]] = []
         for row in rows:
             try:
                 payload = json.loads(str(row["payload_json"]))
             except ValueError:
                 payload = {}
+            caller_phone = str(payload.get("caller_phone", ""))
+            call_sid_str = str(row["call_sid"])
+            if filt and filt not in call_sid_str.lower() and filt not in caller_phone.lower():
+                continue
+            pm = str(payload.get("payment_method", "unspecified"))
             results.append(
                 {
                     "id": int(row["id"]),
                     "created_at_utc": str(row["created_at_utc"]),
-                    "call_sid": str(row["call_sid"]),
+                    "call_sid": call_sid_str,
                     "turn_id": str(row["turn_id"]),
                     "merchant": str(row["merchant"]),
                     "normalized_merchant": str(row["normalized_merchant"]),
@@ -321,6 +360,13 @@ class CallLedgerStore:
                     "short_hash": str(row["entry_hash"])[:8],
                     "notes": str(payload.get("notes", "")),
                     "items": payload.get("items", []),
+                    "payment_method": pm,
+                    "irs_1099_eligible": is_1099_nec_eligible_rail(pm) and str(row["entry_type"]).upper() == "EXPENSE",
+                    "business_purpose": str(payload.get("business_purpose", "")),
+                    "tip_minor": int(payload.get("tip_minor", 0) or 0),
+                    "retainage_minor": int(payload.get("retainage_minor", 0) or 0),
+                    "reversal_of_id": payload.get("reversal_of_id"),
+                    "caller_phone": caller_phone,
                 }
             )
         return results
@@ -330,26 +376,45 @@ class CallLedgerStore:
         currency: str = "USD",
         threshold_minor: int = 200_000,
     ) -> list[dict[str, Any]]:
-        """Aggregate confirmed EXPENSE totals by vendor for 2026 IRS 1099-NEC tracking."""
+        """Aggregate confirmed 1099-NEC-eligible EXPENSE totals by canonical vendor (less Credit Memos)."""
         safe_threshold = max(1, int(threshold_minor))
         with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 """
-                SELECT normalized_merchant,
-                       MAX(merchant) AS display_merchant,
-                       COUNT(*) AS payout_count,
-                       COALESCE(SUM(verified_total_minor), 0) AS ytd_minor
+                SELECT normalized_merchant, merchant, entry_type, verified_total_minor, payload_json
                 FROM ledger_entries
-                WHERE currency = ? AND entry_type = 'EXPENSE' AND confirmation_status = 'CONFIRMED'
-                GROUP BY normalized_merchant
-                ORDER BY ytd_minor DESC, normalized_merchant ASC
+                WHERE currency = ? AND entry_type IN ('EXPENSE', 'CREDIT_MEMO')
+                  AND confirmation_status = 'CONFIRMED'
+                ORDER BY id ASC
                 """,
                 (currency.upper(),),
             ).fetchall()
 
-        summary: list[dict[str, Any]] = []
+        agg: dict[str, dict[str, Any]] = {}
         for row in rows:
-            ytd_minor = int(row["ytd_minor"])
+            try:
+                payload = json.loads(str(row["payload_json"]))
+            except ValueError:
+                payload = {}
+            pm = str(payload.get("payment_method", "unspecified"))
+            if not is_1099_nec_eligible_rail(pm):
+                continue
+            key = canonical_merchant_key(str(row["normalized_merchant"]))
+            bucket = agg.setdefault(
+                key,
+                {"merchant": str(row["merchant"]), "payout_count": 0, "ytd_minor": 0},
+            )
+            bucket["merchant"] = str(row["merchant"])
+            amt = int(row["verified_total_minor"])
+            if str(row["entry_type"]).upper() == "CREDIT_MEMO":
+                bucket["ytd_minor"] = max(0, int(bucket["ytd_minor"]) - amt)
+            else:
+                bucket["payout_count"] = int(bucket["payout_count"]) + 1
+                bucket["ytd_minor"] = int(bucket["ytd_minor"]) + amt
+
+        summary: list[dict[str, Any]] = []
+        for key, bucket in sorted(agg.items(), key=lambda kv: (-int(kv[1]["ytd_minor"]), kv[0])):
+            ytd_minor = int(bucket["ytd_minor"])
             pct = (ytd_minor * 100) // safe_threshold
             if ytd_minor >= safe_threshold:
                 status = "EXCEEDED_W9_REQUIRED"
@@ -359,9 +424,9 @@ class CallLedgerStore:
                 status = "BELOW_THRESHOLD"
             summary.append(
                 {
-                    "normalized_merchant": str(row["normalized_merchant"]),
-                    "merchant": str(row["display_merchant"]),
-                    "payout_count": int(row["payout_count"]),
+                    "normalized_merchant": key,
+                    "merchant": str(bucket["merchant"]),
+                    "payout_count": int(bucket["payout_count"]),
                     "ytd_minor": ytd_minor,
                     "threshold_minor": safe_threshold,
                     "threshold_pct": pct,
@@ -369,6 +434,149 @@ class CallLedgerStore:
                 }
             )
         return summary
+
+    def record_credit_memo_reversal(
+        self,
+        original_id: int,
+        *,
+        reason: str = "Owner reversal",
+        call_sid: str = "CA_WEB_REVERSAL",
+    ) -> tuple[int, str, dict[str, Any]]:
+        """Append an immutable CREDIT_MEMO reversing an existing confirmed entry (never deletes rows)."""
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT id, merchant, entry_type, currency, verified_total_minor, payload_json
+                FROM ledger_entries
+                WHERE id = ? LIMIT 1
+                """,
+                (int(original_id),),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Ledger entry #{original_id} not found")
+        if str(row["entry_type"]).upper() == "CREDIT_MEMO":
+            raise ValueError("Cannot reverse an entry that is already a CREDIT_MEMO")
+        try:
+            payload = json.loads(str(row["payload_json"]))
+        except ValueError:
+            payload = {}
+        amt = int(row["verified_total_minor"])
+        pm = str(payload.get("payment_method", "unspecified"))
+        cm_entry = VoiceLedgerEntry(
+            call_sid=call_sid,
+            turn_id=f"reversal-{int(original_id)}",
+            merchant=str(row["merchant"]),
+            entry_type="CREDIT_MEMO",
+            currency=str(row["currency"]),
+            items=(
+                VoiceLineItem(
+                    description=f"Credit Memo reversing entry #{int(original_id)}",
+                    quantity=1,
+                    unit_price_minor=amt,
+                    claimed_line_total_minor=amt,
+                ),
+            ),
+            claimed_total_minor=amt,
+            notes=f"Immutable Credit Memo reversing #{int(original_id)}: {reason.strip()[:120]}",
+            payment_method=pm,
+            reversal_of_id=int(original_id),
+            caller_phone=str(payload.get("caller_phone", "")),
+        )
+        rec_id, created = self.record_entry_idempotent(cm_entry, confirmation_status="CONFIRMED")
+        entry_hash = self.get_entry_hash(rec_id)
+        return rec_id, entry_hash, {
+            "created": created,
+            "reversal_of_id": int(original_id),
+            "merchant": cm_entry.merchant,
+            "currency": cm_entry.currency,
+            "reversed_amount_minor": amt,
+            "short_hash": entry_hash[:8],
+        }
+
+    def export_quickbooks_csv(
+        self,
+        *,
+        caller_filter: str = "",
+        tz_name: str = "America/New_York",
+    ) -> str:
+        """Export QuickBooks Online / CPA-ready CSV with Schedule C, 1099 rail, and SHA-256 audit codes."""
+        entries = self.list_recent_entries(limit=200, caller_filter=caller_filter)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "Date_US",
+                "Record_ID",
+                "Entry_Type",
+                "Vendor_Name",
+                "Canonical_Vendor",
+                "Payment_Method",
+                "Currency",
+                "Verified_Amount",
+                "Tip_Payable",
+                "Retainage",
+                "IRS_1099_NEC_Eligible",
+                "Business_Purpose",
+                "SHA256_Audit_Code",
+                "Notes",
+            ]
+        )
+        for item in reversed(entries):
+            raw_ts = str(item["created_at_utc"])
+            try:
+                parsed_dt = datetime.fromisoformat(raw_ts)
+                _, local_date = us_local_tax_year(tz_name, parsed_dt)
+            except ValueError:
+                local_date = raw_ts[:10]
+            cur = str(item["currency"]).upper()
+            amt_minor = int(item["verified_total_minor"])
+            sign = -1 if str(item["entry_type"]).upper() == "CREDIT_MEMO" else 1
+            if cur in {"VND", "JPY"}:
+                amt_fmt = str(sign * amt_minor)
+                tip_fmt = str(int(item["tip_minor"]))
+                ret_fmt = str(int(item["retainage_minor"]))
+            else:
+                amt_fmt = f"{(sign * amt_minor) / 100:.2f}"
+                tip_fmt = f"{int(item['tip_minor']) / 100:.2f}"
+                ret_fmt = f"{int(item['retainage_minor']) / 100:.2f}"
+            writer.writerow(
+                [
+                    local_date,
+                    item["id"],
+                    item["entry_type"],
+                    item["merchant"],
+                    item["normalized_merchant"],
+                    item["payment_method"],
+                    cur,
+                    amt_fmt,
+                    tip_fmt,
+                    ret_fmt,
+                    "YES" if item["irs_1099_eligible"] else "NO",
+                    item["business_purpose"],
+                    item["short_hash"],
+                    item["notes"],
+                ]
+            )
+        return buf.getvalue()
+
+    def query_vendor_or_summary(self, vendor_query: str = "") -> dict[str, Any]:
+        """Deterministic read-only lookup for spoken voice queries (zero LLM hallucination, M20)."""
+        q_clean = canonical_merchant_key(vendor_query) if vendor_query.strip() else ""
+        vendors = self.list_vendor_1099_summary(currency="USD")
+        if q_clean:
+            for v in vendors:
+                if q_clean in v["normalized_merchant"] or v["normalized_merchant"] in q_clean:
+                    return {"matched": True, "vendor": v}
+            return {"matched": False, "query": vendor_query.strip(), "vendors_count": len(vendors)}
+        return {
+            "matched": True,
+            "summary": {
+                "entries_count": self.count_entries(),
+                "usd_sales_minor": self.ytd_total_minor("USD", "SALE"),
+                "usd_expenses_minor": self.ytd_total_minor("USD", "EXPENSE"),
+                "vendors_1099_alert_count": sum(1 for v in vendors if v["status"] != "BELOW_THRESHOLD"),
+            },
+        }
 
     def summary_metrics(self, threshold_minor: int = 200_000) -> dict[str, Any]:
         """Compute live integer KPI summary and SHA-256 chain verification status."""
@@ -408,6 +616,8 @@ class CallLedgerStore:
                 ),
                 claimed_total_minor=175_000,
                 notes="Synthetic YTD subcontractor baseline ($1,750 — 87% of 2026 1099-NEC $2,000 limit)",
+                payment_method="zelle",
+                business_purpose="Commercial copper rough-in labor",
             ),
             VoiceLedgerEntry(
                 call_sid="CA_DEMO_SEED_001",
@@ -425,6 +635,8 @@ class CallLedgerStore:
                 ),
                 claimed_total_minor=42_000,
                 notes="Synthetic nail salon supply restock (Schedule C Line 22)",
+                payment_method="check",
+                business_purpose="Weekly salon consumables restock",
             ),
             VoiceLedgerEntry(
                 call_sid="CA_DEMO_SEED_001",
@@ -442,6 +654,8 @@ class CallLedgerStore:
                 ),
                 claimed_total_minor=128_000,
                 notes="Synthetic daily counter sales (Schedule C Line 1)",
+                payment_method="credit_card",
+                business_purpose="Daily counter sales",
             ),
         )
         inserted = 0
