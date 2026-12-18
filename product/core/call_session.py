@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from product.core.models import VoiceLedgerEntry, VoiceLineItem
+from product.core.models import VoiceLedgerEntry, VoiceLineItem, compute_tax_minor
 from product.core.us_market_utils import (
     canonical_merchant_key,
     is_1099_nec_eligible_rail,
@@ -50,6 +50,13 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
 
 CREATE INDEX IF NOT EXISTS idx_ledger_currency_type
     ON ledger_entries (currency, entry_type, confirmation_status);
+
+CREATE TABLE IF NOT EXISTS vendor_profiles (
+    normalized_merchant TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    has_w9 INTEGER NOT NULL DEFAULT 0,
+    updated_at_utc TEXT NOT NULL
+);
 """
 
 
@@ -321,6 +328,84 @@ class CallLedgerStore:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM ledger_entries").fetchone()
             return int(row["cnt"]) if row is not None else 0
 
+    def set_vendor_w9_status(self, merchant: str, has_w9: bool) -> dict[str, Any]:
+        """Record or update per-vendor Form W-9 on-file status in SQLite (U08)."""
+        display = " ".join(merchant.strip().split())[:80]
+        if not display:
+            raise ValueError("merchant must be non-empty")
+        key = canonical_merchant_key(display)
+        now_utc = datetime.now(timezone.utc).isoformat()
+        flag = 1 if has_w9 else 0
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO vendor_profiles (normalized_merchant, display_name, has_w9, updated_at_utc)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(normalized_merchant) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    has_w9 = excluded.has_w9,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (key, display, flag, now_utc),
+            )
+        return {
+            "normalized_merchant": key,
+            "merchant": display,
+            "has_w9": bool(flag),
+            "updated_at_utc": now_utc,
+        }
+
+    def get_vendor_w9_status(self, merchant: str) -> bool:
+        """Return True if a Form W-9 is recorded on file for this canonical vendor (U08)."""
+        key = canonical_merchant_key(merchant)
+        if not key:
+            return False
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT has_w9 FROM vendor_profiles WHERE normalized_merchant = ? LIMIT 1",
+                (key,),
+            ).fetchone()
+            return bool(int(row["has_w9"])) if row is not None else False
+
+    def list_vendor_w9_map(self) -> dict[str, bool]:
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute("SELECT normalized_merchant, has_w9 FROM vendor_profiles").fetchall()
+            return {str(r["normalized_merchant"]): bool(int(r["has_w9"])) for r in rows}
+
+    def latest_reversible_entry_id(self, call_sid: str = "") -> int | None:
+        """Return the newest non-CREDIT_MEMO confirmed entry ID (optionally scoped to call_sid) not yet reversed."""
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, call_sid, entry_type, payload_json
+                FROM ledger_entries
+                WHERE confirmation_status = 'CONFIRMED'
+                ORDER BY id DESC
+                LIMIT 100
+                """
+            ).fetchall()
+        reversed_ids: set[int] = set()
+        for row in rows:
+            if str(row["entry_type"]).upper() == "CREDIT_MEMO":
+                try:
+                    payload = json.loads(str(row["payload_json"]))
+                    rev_of = payload.get("reversal_of_id")
+                    if isinstance(rev_of, int):
+                        reversed_ids.add(rev_of)
+                except ValueError:
+                    pass
+        target_sid = call_sid.strip()
+        for row in rows:
+            if str(row["entry_type"]).upper() == "CREDIT_MEMO":
+                continue
+            rid = int(row["id"])
+            if rid in reversed_ids:
+                continue
+            if target_sid and str(row["call_sid"]) != target_sid:
+                continue
+            return rid
+        return None
+
     def list_recent_entries(
         self,
         limit: int = 50,
@@ -427,12 +512,14 @@ class CallLedgerStore:
                 bucket["payout_count"] = int(bucket["payout_count"]) + 1
                 bucket["ytd_minor"] = int(bucket["ytd_minor"]) + amt
 
+        w9_map = self.list_vendor_w9_map()
         summary: list[dict[str, Any]] = []
         for key, bucket in sorted(agg.items(), key=lambda kv: (-int(kv[1]["ytd_minor"]), kv[0])):
             ytd_minor = int(bucket["ytd_minor"])
             pct = (ytd_minor * 100) // safe_threshold
+            has_w9 = bool(w9_map.get(key, False))
             if ytd_minor >= safe_threshold:
-                status = "EXCEEDED_W9_REQUIRED"
+                status = "THRESHOLD_REACHED_W9_ON_FILE" if has_w9 else "EXCEEDED_W9_REQUIRED"
             elif pct >= 85:
                 status = "APPROACHING_1099"
             else:
@@ -445,6 +532,7 @@ class CallLedgerStore:
                     "ytd_minor": ytd_minor,
                     "threshold_minor": safe_threshold,
                     "threshold_pct": pct,
+                    "has_w9": has_w9,
                     "status": status,
                 }
             )
@@ -583,13 +671,20 @@ class CallLedgerStore:
                 if q_clean in v["normalized_merchant"] or v["normalized_merchant"] in q_clean:
                     return {"matched": True, "vendor": v}
             return {"matched": False, "query": vendor_query.strip(), "vendors_count": len(vendors)}
+        usd_sales = self.ytd_total_minor("USD", "SALE")
+        usd_expenses = self.ytd_total_minor("USD", "EXPENSE")
+        tax_base = max(0, usd_sales - usd_expenses) if usd_sales > usd_expenses else usd_sales
         return {
             "matched": True,
             "summary": {
                 "entries_count": self.count_entries(),
-                "usd_sales_minor": self.ytd_total_minor("USD", "SALE"),
-                "usd_expenses_minor": self.ytd_total_minor("USD", "EXPENSE"),
-                "vendors_1099_alert_count": sum(1 for v in vendors if v["status"] != "BELOW_THRESHOLD"),
+                "usd_sales_minor": usd_sales,
+                "usd_expenses_minor": usd_expenses,
+                "net_profit_usd_minor": max(0, usd_sales - usd_expenses),
+                "quarterly_tax_reserve_usd_minor": compute_tax_minor(tax_base, 2500),
+                "vendors_1099_alert_count": sum(
+                    1 for v in vendors if v["status"] in {"EXCEEDED_W9_REQUIRED", "APPROACHING_1099"}
+                ),
             },
         }
 
@@ -597,11 +692,16 @@ class CallLedgerStore:
         """Compute live integer KPI summary and SHA-256 chain verification status."""
         chain_valid, verified_rows = self.verify_hash_chain()
         vendors = self.list_vendor_1099_summary(currency="USD", threshold_minor=threshold_minor)
-        alert_vendors = sum(1 for v in vendors if v["status"] != "BELOW_THRESHOLD")
+        alert_vendors = sum(1 for v in vendors if v["status"] in {"EXCEEDED_W9_REQUIRED", "APPROACHING_1099"})
+        usd_sales = self.ytd_total_minor("USD", "SALE")
+        usd_expenses = self.ytd_total_minor("USD", "EXPENSE")
+        tax_base = max(0, usd_sales - usd_expenses) if usd_sales > usd_expenses else usd_sales
         return {
             "entries_count": self.count_entries(),
-            "usd_sales_minor": self.ytd_total_minor("USD", "SALE"),
-            "usd_expenses_minor": self.ytd_total_minor("USD", "EXPENSE"),
+            "usd_sales_minor": usd_sales,
+            "usd_expenses_minor": usd_expenses,
+            "net_profit_usd_minor": max(0, usd_sales - usd_expenses),
+            "quarterly_tax_reserve_usd_minor": compute_tax_minor(tax_base, 2500),
             "vnd_sales_minor": self.ytd_total_minor("VND", "SALE"),
             "vnd_expenses_minor": self.ytd_total_minor("VND", "EXPENSE"),
             "chain_valid": chain_valid,

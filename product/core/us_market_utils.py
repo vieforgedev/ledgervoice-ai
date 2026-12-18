@@ -107,6 +107,23 @@ _MILEAGE_RE = re.compile(
 )
 
 # M10: Spoken money idioms (English + Vietnamese-American)
+_TIME_SHORTHAND_RE = re.compile(
+    r"\b(?:at\s+)?(?:one|two|three|four|five|six|seven|eight|nine)\s+fifty\s*(?:am|pm|a\.m\.|p\.m\.)\b",
+    re.IGNORECASE,
+)
+_SMALL_TICKET_CONTEXT_RE = re.compile(
+    r"\b(?:coffee|starbucks|latte|espresso|donut|bagel|parking|toll|soda|water|snack|burger|taco|tea|sandwich|breakfast|milk|bread|cup|ice|tip)\b",
+    re.IGNORECASE,
+)
+_SHORTHAND_FIFTY_RE = re.compile(
+    r"\b(one|a|two|three|four|five|six|seven|eight|nine)\s+fifty(?:\s*(bucks|dollars))?\b",
+    re.IGNORECASE,
+)
+_SHORTHAND_FIFTY_MAP: dict[str, int] = {
+    "a": 1, "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+}
+
 _SPOKEN_MONEY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bhalf\s+a\s+grand\b", re.IGNORECASE), "$500"),
     (re.compile(r"\ba\s+grand\s+and\s+a\s+half\b", re.IGNORECASE), "$1500"),
@@ -114,15 +131,6 @@ _SPOKEN_MONEY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bone\s+grand\b|\ba\s+grand\b", re.IGNORECASE), "$1000"),
     (re.compile(r"\btwo\s+grand\b", re.IGNORECASE), "$2000"),
     (re.compile(r"\bthree\s+grand\b", re.IGNORECASE), "$3000"),
-    (re.compile(r"\b(?:one|a)\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$150"),
-    (re.compile(r"\btwo\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$250"),
-    (re.compile(r"\bthree\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$350"),
-    (re.compile(r"\bfour\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$450"),
-    (re.compile(r"\bfive\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$550"),
-    (re.compile(r"\bsix\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$650"),
-    (re.compile(r"\bseven\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$750"),
-    (re.compile(r"\beight\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$850"),
-    (re.compile(r"\bnine\s+fifty\s*(?:bucks|dollars)?\b", re.IGNORECASE), "$950"),
     (re.compile(r"\bbucks\b", re.IGNORECASE), "dollars"),
     # Vietnamese-American spoken idioms (accented & unaccented)
     (re.compile(r"\b(?:một|mot)\s+(?:ngàn|ngan|nghìn|nghin)\s+(?:rưỡi|ruoi)\s*(?:đô|do|usd)?\b", re.IGNORECASE), "$1500"),
@@ -351,10 +359,26 @@ def _scale_decimal_str(raw: str, factor: int) -> str:
 
 
 def normalize_spoken_money_idioms(text: str) -> str:
-    """Convert U.S. & bilingual spoken money slang/word-numbers & NFKC digits to canonical form (M10)."""
+    """Convert U.S. & bilingual spoken money slang/word-numbers & NFKC digits to canonical form (M10/U16)."""
     if not text:
         return ""
     out = unicodedata.normalize("NFKC", text)
+    # Disambiguate US "four fifty" ($4.50 coffee/parking vs $450 contractor vs 4:50 PM time)
+    is_small_ticket = _SMALL_TICKET_CONTEXT_RE.search(out) is not None
+
+    def _repl_shorthand_fifty(m: re.Match[str]) -> str:
+        tail = out[m.end() : m.end() + 8].lstrip().lower()
+        if tail.startswith(("am", "pm", "a.m", "p.m")):
+            return m.group(0)
+        head = _SHORTHAND_FIFTY_MAP.get(m.group(1).lower(), 0)
+        if head <= 0:
+            return m.group(0)
+        has_dollar_unit = bool(m.group(2))
+        if is_small_ticket and not has_dollar_unit:
+            return f"${head}.50"
+        return f"${head * 100 + 50}"
+
+    out = _SHORTHAND_FIFTY_RE.sub(_repl_shorthand_fifty, out)
     for pattern, repl in _SPOKEN_MONEY_PATTERNS:
         out = pattern.sub(repl, out)
     out = _VI_TRIEU_RUOI_RE.sub(lambda m: str(int(m.group(1)) * 1_000_000 + 500_000), out)

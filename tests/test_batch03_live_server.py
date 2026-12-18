@@ -1074,3 +1074,78 @@ def test_bec_hold_sha256_vi_injection_and_ws_streaming_ack(tmp_path: Path) -> No
         full_text = "".join(f.get("token", "") for f in frames if f.get("type") == "text")
         assert "1099-NEC" in full_text
         assert "85%" in full_text
+
+
+def test_ui_trilingual_switcher_hotline_display_and_caller_phone_privacy_masking(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=tmp_path / "ui_priv.db",
+        env_override={
+            "LLM_PROVIDER": "deterministic",
+            "TWILIO_PHONE_NUMBER": "+18778131440",
+            "LEDGERVOICE_SMS_ENABLED": "0",
+        },
+        seed_demo=False,
+    )
+    with TestClient(app) as client:
+        # 1. Verify HTML & JS carry independent EN/VI/ES UI switcher, live hotline bar & per-tab session isolation
+        idx_html = client.get("/").text
+        assert 'id="ui-lang-toggle"' in idx_html
+        assert 'data-ui-lang="en"' in idx_html
+        assert 'data-ui-lang="vi"' in idx_html
+        assert 'data-ui-lang="es"' in idx_html
+        assert 'id="hotline-tel-link"' in idx_html
+        assert 'id="copy-hotline-btn"' in idx_html
+
+        app_js = client.get("/static/app.js").text
+        assert "UI_I18N" in app_js
+        assert "TAB_CALL_SID_STORAGE_KEY" in app_js
+        assert "CA_WEB_" in app_js
+        assert "innerHTML" not in app_js
+
+        # 2. Verify real US hotline formatted cleanly in config_status
+        ov0 = client.get("/api/overview").json()
+        assert ov0["config_status"]["twilio_hotline_display"] == "+1 (877) 813-1440"
+        assert ov0["config_status"]["twilio_hotline_e164"] == "+18778131440"
+
+        # 3. Verify raw caller_phone is masked across /api/overview (entries, sessions, recent_events)
+        secret_caller = "+14158889922"
+        turn_resp = client.post(
+            "/api/simulator/turn",
+            json={
+                "call_sid": "CA_PRIV_01",
+                "action": "prompt",
+                "lang": "en-US",
+                "caller_phone": secret_caller,
+                "text": "Paid Mike Plumbing 250 dollars for pipe valve",
+            },
+        )
+        assert turn_resp.status_code == 200
+        assert secret_caller not in turn_resp.text
+
+        conf_resp = client.post("/api/sessions/CA_PRIV_01/confirm")
+        assert conf_resp.status_code == 200
+        assert secret_caller not in conf_resp.text
+
+        ov1 = client.get("/api/overview")
+        assert ov1.status_code == 200
+        assert secret_caller not in ov1.text
+        ov1_data = ov1.json()
+        assert len(ov1_data["entries"]) == 1
+        assert ov1_data["entries"][0]["caller_phone"] == "+141***9922"
+
+        # Caller filter still works accurately against stored caller phone before masking
+        ov_match = client.get("/api/overview", params={"caller": "8889922"}).json()
+        assert len(ov_match["entries"]) == 1
+        assert ov_match["entries"][0]["caller_phone"] == "+141***9922"
+
+    # 4. Placeholder 555 numbers must NOT be exposed as clickable live hotlines
+    app_placeholder = create_app(
+        db_path=tmp_path / "ui_ph.db",
+        env_override={"TWILIO_PHONE_NUMBER": "+15550100000"},
+        seed_demo=False,
+    )
+    with TestClient(app_placeholder) as client:
+        cfg_ph = client.get("/api/overview").json()["config_status"]
+        assert cfg_ph["twilio_hotline_display"] == ""
+        assert cfg_ph["twilio_hotline_e164"] == ""
+

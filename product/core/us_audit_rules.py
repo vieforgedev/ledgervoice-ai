@@ -114,8 +114,11 @@ _SCHEDULE_C_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Supplies & Materials (Line 22)",
         (
-            "supplies", "materials", "paint", "pipe", "lumber", "polish", "acrylic",
-            "gel", "milk", "coffee", "produce", "materiales", "vật tư", "sơn", "nguyên liệu",
+            "supplies", "supply", "materials", "paint", "pipe", "lumber", "polish", "acrylic",
+            "gel", "milk", "coffee", "produce", "copper", "fittings", "hardware", "drywall",
+            "shingles", "concrete", "cement", "pvc", "breaker", "wire", "wiring", "nails",
+            "screws", "valve", "home depot", "lowe's", "ace hardware",
+            "materiales", "vật tư", "sơn", "nguyên liệu", "ống đồng", "phụ kiện",
         ),
     ),
     (
@@ -145,6 +148,22 @@ def has_subcontractor_signal(text: str) -> bool:
     return any(hint in folded for hint in _SUBCONTRACTOR_HINTS)
 
 _SALE_HINTS = ("sold", "sale", "invoice", "billed", "vendí", "vendi", "factura", "bán", "thu")
+
+_PERSONAL_COMMINGLING_RE = re.compile(
+    r"\b(?:personal\s+(?:expense|use|dinner|shopping|trip|purchase|bill|item)|family\s+vacation"
+    r"|groceries|grocery\s+store|gym\s+membership|netflix|spotify|birthday\s+gift"
+    r"|chi\s+tieu\s+ca\s+nhan|mua\s+do\s+gia\s+dinh|du\s+lich\s+gia\s+dinh|di\s+cho\s+gia\s+dinh"
+    r"|gasto\s+personal|vacaciones\s+familiares|supermercado\s+personal)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_personal_commingling(text: str) -> bool:
+    """Return True if an expense appears to mix personal spending into Schedule C books (U10)."""
+    if not text or not text.strip():
+        return False
+    folded = fold_vietnamese_ascii(text)
+    return _PERSONAL_COMMINGLING_RE.search(text) is not None or _PERSONAL_COMMINGLING_RE.search(folded) is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -498,6 +517,19 @@ def audit_voice_entry(
                 ),
             )
         )
+    if entry.entry_type.upper() == "EXPENSE" and detect_personal_commingling(category_blob):
+        findings.append(
+            AuditFinding(
+                code="PERSONAL_COMMINGLING_REVIEW",
+                severity="WARNING",
+                risk_delta=20,
+                field="notes",
+                message=(
+                    "Potential personal expense detected (IRS Schedule C audit red flag): "
+                    "keep personal spending separate from deductible business books."
+                ),
+            )
+        )
     if entry.tip_minor > 0:
         findings.append(
             AuditFinding(
@@ -663,6 +695,14 @@ def build_atc_readback(
                 "vi-VN": "Giá cao hơn 30 phần trăm so với mức thường.",
             }[norm_lang]
         )
+    if "PERSONAL_COMMINGLING_REVIEW" in codes:
+        alerts.append(
+            {
+                "en-US": "Heads up: looks like a personal expense, verify business deduction.",
+                "es-US": "Aviso: parece un gasto personal, verifique si es deducible.",
+                "vi-VN": "Lưu ý: có dấu hiệu chi tiêu cá nhân, nhớ tách khỏi sổ kinh doanh.",
+            }[norm_lang]
+        )
     if has_8khz_confusable_amount(verdict.computed_total_minor, entry.currency):
         digits_spelled = " ".join(str(verdict.computed_total_minor // 100))
         alerts.append(
@@ -718,7 +758,76 @@ _MERCHANT_AFTER_VERB_RE = re.compile(
 
 _TIP_RE = re.compile(r"\b(?:plus|with|and|gồm|cộng|con)?\s*\$?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:dollars?|đô|dólares?)?\s*(?:in\s+|for\s+)?(?:tips?|tiền\s+tip|propina)\b|\b(?:tips?|tiền\s+tip|propina)\s*(?:of\s+|là\s+)?\$?(\d[\d,]*(?:\.\d{1,2})?)\b", re.IGNORECASE)
 _RETAINAGE_RE = re.compile(r"\b(?:retainage|withheld|giữ\s+lại)\s*(?:of\s+|là\s+)?\$?(\d[\d,]*(?:\.\d{1,2})?)\b", re.IGNORECASE)
+_JOB_PROJECT_RE = re.compile(
+    r"\b(?:for\s+|on\s+|to\s+)?(?:project|job|công\s+trình|dự\s+án|proyecto)\s*:?\s*([A-Za-zÀ-ỹ0-9][A-Za-zÀ-ỹ0-9 '&-]{1,42})(?=[,.;]|$)",
+    re.IGNORECASE,
+)
 _PURPOSE_RE = re.compile(r"\b(?:for|with|about|với|để|para)\s+([A-Za-zÀ-ỹ0-9 ,'-]{4,60})$", re.IGNORECASE)
+_MULTI_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:\s*;\s*|\s*,\s*(?:and\s+|then\s+|also\s+|plus\s+|và\s+|rồi\s+|thêm\s+|y\s+|también\s+)?|\s+(?:and\s+then|and\s+also|and\s+(?=paid|bought|spent|sold|trả|mua|chi|bán|pagué|compré|vendí)|và\s+(?=trả|mua|chi|bán|đổ|thu)|rồi\s+(?=trả|mua|chi|bán|đổ|thu)|y\s+(?=pagué|compré|vendí))\s*)",
+    re.IGNORECASE,
+)
+
+
+def parse_spoken_entries_deterministic(
+    transcript: str,
+    *,
+    call_sid: str,
+    turn_id: str,
+    default_merchant: str = "Harbor Bean Coffee Roasters",
+    has_w9_on_file: bool = False,
+    tax_year: int = 2026,
+    as_of_month: int = 12,
+    caller_phone: str = "",
+) -> list[tuple[VoiceLedgerEntry, USContext]]:
+    """Parse one or multiple spoken bookkeeping items from a single utterance (multi-item batch safe)."""
+    raw_clean = " ".join(transcript.strip().split())
+    if not raw_clean:
+        return []
+    # Do not split when explicit qty * unit = total invoice phrasing is present
+    if _QTY_PRICE_RE.search(raw_clean) or _TOTAL_RE.search(raw_clean):
+        single = parse_spoken_entry_deterministic(
+            raw_clean,
+            call_sid=call_sid,
+            turn_id=turn_id,
+            default_merchant=default_merchant,
+            has_w9_on_file=has_w9_on_file,
+            tax_year=tax_year,
+            as_of_month=as_of_month,
+            caller_phone=caller_phone,
+        )
+        return [single] if single is not None else []
+
+    clauses = [c.strip(" ,;.") for c in _MULTI_CLAUSE_SPLIT_RE.split(raw_clean) if c and c.strip(" ,;.")]
+    if len(clauses) >= 2:
+        parsed_multi: list[tuple[VoiceLedgerEntry, USContext]] = []
+        for idx, clause in enumerate(clauses[:10], start=1):
+            item = parse_spoken_entry_deterministic(
+                clause,
+                call_sid=call_sid,
+                turn_id=f"{turn_id}-i{idx}",
+                default_merchant=default_merchant,
+                has_w9_on_file=has_w9_on_file,
+                tax_year=tax_year,
+                as_of_month=as_of_month,
+                caller_phone=caller_phone,
+            )
+            if item is not None:
+                parsed_multi.append(item)
+        if len(parsed_multi) >= 2:
+            return parsed_multi
+
+    single = parse_spoken_entry_deterministic(
+        raw_clean,
+        call_sid=call_sid,
+        turn_id=turn_id,
+        default_merchant=default_merchant,
+        has_w9_on_file=has_w9_on_file,
+        tax_year=tax_year,
+        as_of_month=as_of_month,
+        caller_phone=caller_phone,
+    )
+    return [single] if single is not None else []
 
 
 _NEGATIVE_AMOUNT_RE = re.compile(
@@ -750,8 +859,12 @@ def parse_spoken_entry_deterministic(
         return None
 
     payment_method = detect_payment_method(text)
+    job_m = _JOB_PROJECT_RE.search(text)
     purpose_m = _PURPOSE_RE.search(text)
-    business_purpose = purpose_m.group(1).strip(" .,") if purpose_m else ""
+    if job_m:
+        business_purpose = f"Job: {job_m.group(1).strip(' .,')}"
+    else:
+        business_purpose = purpose_m.group(1).strip(" .,") if purpose_m else ""
 
     # Special fast-path: 2026 IRS Standard Mileage Deduction ("drove 120 miles for client site")
     mileage = parse_mileage_deduction(text, as_of_month=as_of_month)

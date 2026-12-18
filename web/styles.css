@@ -187,6 +187,119 @@ body {
   background: currentColor;
 }
 
+.dot-live {
+  background: var(--color-accent);
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
+}
+
+/* Interface Language Switcher (Top Bar) */
+.ui-lang-toggle {
+  display: inline-flex;
+  align-items: center;
+  background: var(--color-primary);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  padding: 2px 3px 2px 8px;
+  gap: 3px;
+}
+
+.ui-lang-tag,
+.voice-lang-tag {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-muted);
+  margin-right: 2px;
+  white-space: nowrap;
+}
+
+.ui-lang-btn {
+  min-width: 34px;
+  min-height: 32px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.ui-lang-btn:hover:not(.active) {
+  color: var(--color-fg);
+  background: var(--color-secondary);
+}
+
+.ui-lang-btn.active {
+  background: var(--color-info);
+  color: #03131f;
+}
+
+/* Live Hotline Callout Bar */
+.hotline-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid rgba(34, 197, 94, 0.42);
+  background: linear-gradient(90deg, rgba(34, 197, 94, 0.12) 0%, rgba(14, 18, 35, 0.96) 55%);
+}
+
+.hotline-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.hotline-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #86efac;
+  white-space: nowrap;
+}
+
+.hotline-number {
+  font-size: 1.02rem;
+  font-weight: 800;
+  color: var(--color-fg);
+  text-decoration: none;
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  background: rgba(2, 6, 23, 0.7);
+  border: 1px solid rgba(34, 197, 94, 0.45);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.hotline-number:hover {
+  border-color: var(--color-accent);
+  color: #bbf7d0;
+}
+
+.hotline-hint {
+  font-size: 0.79rem;
+}
+
+.hotline-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 /* Alerts & Toast */
 .alert-banner {
   display: flex;
@@ -533,6 +646,8 @@ body {
 
 .btn:focus-visible,
 .lang-btn:focus-visible,
+.ui-lang-btn:focus-visible,
+.hotline-number:focus-visible,
 .chip-btn:focus-visible,
 .text-input:focus-visible,
 summary:focus-visible {
@@ -592,13 +707,86 @@ summary:focus-visible {
   flex-shrink: 0;
 }
 
+.btn-mic-live {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(239, 68, 68, 0.75);
+  color: #fecaca;
+}
+
+/* Multi-Item Pending Batch List */
+.batch-box {
+  padding: 12px 14px;
+  background: var(--color-primary);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.batch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--color-elevated);
+  border: 1px solid var(--color-border);
+  font-size: 0.82rem;
+}
+
+.batch-item-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.batch-item-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.btn-xs {
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 0.74rem;
+  border-radius: 6px;
+}
+
+.vendor-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* Language Toggle & Scenario Chips */
 .lang-toggle {
   display: inline-flex;
+  align-items: center;
   background: var(--color-primary);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
-  padding: 3px;
+  padding: 3px 3px 3px 8px;
   gap: 3px;
 }
 
@@ -870,7 +1058,7 @@ summary:focus-visible {
 }
 
 /* Responsive Breakpoints */
-@media (max-width: 1120px) {
+@media (max-width: 1260px) {
   .topbar {
     flex-wrap: wrap;
   }
@@ -894,8 +1082,15 @@ summary:focus-visible {
     padding: 12px 12px 32px;
   }
   .topbar,
+  .hotline-bar,
   .card {
     padding: 14px;
+  }
+  .hotline-actions {
+    width: 100%;
+  }
+  .hotline-actions .btn {
+    width: 100%;
   }
   .kpi-grid {
     grid-template-columns: 1fr;
