@@ -360,11 +360,12 @@ def build_conversation_relay_twiml(
         f'applicationReconnect="{reconnect_attr}" '
         'interruptSensitivity="low" '
         'ignoreBackchannel="true" '
+        'echoPromptFiltering="true" '
         'dtmfDetection="true" '
         f'hints="{hints_safe}">\n'
-        '      <Language code="en-US" transcriptionProvider="deepgram" speechModel="nova-3" ttsProvider="google" voice="en-US-Neural2-F" />\n'
-        '      <Language code="es-US" transcriptionProvider="deepgram" speechModel="nova-3" ttsProvider="google" voice="es-US-Neural2-A" />\n'
-        f'      <Language code="vi-VN" transcriptionProvider="deepgram" ttsProvider="{vi_prov_safe}" voice="{vi_voice_safe}" />'
+        '      <Language code="en-US" transcriptionProvider="deepgram" speechModel="nova-3-general" ttsProvider="google" voice="en-US-Neural2-F" />\n'
+        '      <Language code="es-US" transcriptionProvider="deepgram" speechModel="nova-3-general" ttsProvider="google" voice="es-US-Neural2-A" />\n'
+        f'      <Language code="vi-VN" transcriptionProvider="deepgram" speechModel="nova-3-general" ttsProvider="{vi_prov_safe}" voice="{vi_voice_safe}" />'
         f"{params_block}\n"
         "    </ConversationRelay>\n"
         "  </Connect>\n"
@@ -393,6 +394,7 @@ def build_fallback_relay_twiml(
         'applicationReconnect="true" '
         'interruptSensitivity="low" '
         'ignoreBackchannel="true" '
+        'echoPromptFiltering="true" '
         'dtmfDetection="true">\n'
         '      <Language code="en-US" transcriptionProvider="google" speechModel="telephony" ttsProvider="amazon" voice="Joanna-Neural" />\n'
         '      <Language code="es-US" transcriptionProvider="google" speechModel="telephony" ttsProvider="amazon" voice="Lupe-Neural" />\n'

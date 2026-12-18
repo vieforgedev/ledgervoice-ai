@@ -876,6 +876,22 @@ def create_app(
 
     @app.post("/twiml/fallback")
     async def twilio_voice_fallback(request: Request, stage: str = "") -> Response:
+        body = await request.body()
+        params = dict(parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True))
+        session_status = params.get("SessionStatus", "").strip().lower()
+        call_status = params.get("CallStatus", "").strip().lower()
+        error_code = (params.get("ErrorCode", "") or params.get("ErrorMessage", "")).strip()
+        handoff_data = params.get("HandoffData", "").strip().lower()
+
+        # Normal hangup or clean {"type": "end"} goodbye MUST hang up cleanly instead of reconnecting
+        if not error_code and (
+            session_status in {"completed", "ended"}
+            or call_status == "completed"
+            or handoff_data.startswith("goodbye")
+        ):
+            hangup_xml = '<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Hangup/>\n</Response>\n'
+            return Response(content=hangup_xml, media_type="application/xml")
+
         # On first ConversationRelay provider failure (stage=retry), fail over once to backup STT/TTS (U02)
         if stage.strip().lower() == "retry":
             base_url = _resolve_public_base_url(request, runtime.public_base_url)
@@ -1057,10 +1073,16 @@ def create_app(
     async def dashboard_websocket(websocket: WebSocket) -> None:
         await websocket.accept()
         queue = runtime.hub.subscribe()
+        ping_timeout = max(5.0, float(runtime.ws_ping_interval_s))
         try:
             await websocket.send_json({"type": "initial_state", "overview": runtime.overview_payload()})
             while True:
-                event = await queue.get()
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=ping_timeout)
+                except asyncio.TimeoutError:
+                    # Keep Render's 60s reverse-proxy idle timeout from dropping the dashboard socket
+                    await websocket.send_json({"type": "ping"})
+                    continue
                 await websocket.send_json(
                     {
                         "type": "live_event",
@@ -1088,8 +1110,12 @@ def create_app(
             active_prompt_task = None
 
         async def _run_prompt_and_stream(sess: ConversationRelaySession, msg: Mapping[str, Any]) -> None:
+            sent_open_ack = False
+            sent_final_text = False
             try:
                 async def _emit_ack(ack_frame: dict[str, Any]) -> None:
+                    nonlocal sent_open_ack
+                    sent_open_ack = True
                     await websocket.send_json(ack_frame)
 
                 frames, _ = await _process_prompt_async(
@@ -1099,9 +1125,25 @@ def create_app(
                     on_stream_ack=_emit_ack,
                 )
                 for frame in frames:
+                    if frame.get("type") == "text" and frame.get("last") is True:
+                        sent_final_text = True
                     await websocket.send_json(frame)
+                if sent_open_ack and not sent_final_text:
+                    await websocket.send_json({"type": "text", "token": "", "last": True})
             except asyncio.CancelledError:
                 return
+            except (WebSocketDisconnect, RuntimeError):
+                return
+            except Exception:
+                # Never leave ConversationRelay hanging with an unclosed last:false text stream
+                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                    await websocket.send_json(
+                        {
+                            "type": "text",
+                            "token": "Sorry, I hit a brief snag. Please repeat your last item.",
+                            "last": True,
+                        }
+                    )
 
         try:
             while True:

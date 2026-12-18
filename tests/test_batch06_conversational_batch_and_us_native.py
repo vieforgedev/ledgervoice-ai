@@ -301,3 +301,56 @@ def test_twilio_production_flags_fallback_retry_and_web_batch_w9_endpoints(tmp_p
             v for v in w9_resp["overview"]["metrics"]["vendors_1099"] if v["normalized_merchant"] == "mike plumbing"
         )
         assert mike_v["has_w9"] is True
+
+
+def test_live_call_hardening_nova3_general_echo_filter_and_clean_goodbye_hangup(tmp_path: Path) -> None:
+    # 1. TwiML uses exact Twilio Deepgram ID "nova-3-general" (prevents Error 64101) + echoPromptFiltering="true"
+    twiml = build_conversation_relay_twiml("wss://example.onrender.com/ws/twilio")
+    root = ET.fromstring(twiml)  # noqa: S314
+    relay = root.find("./Connect/ConversationRelay")
+    assert relay is not None
+    assert relay.attrib["echoPromptFiltering"] == "true"
+    langs = {el.attrib["code"]: el.attrib for el in relay.findall("Language")}
+    assert langs["en-US"]["speechModel"] == "nova-3-general"
+    assert langs["es-US"]["speechModel"] == "nova-3-general"
+    assert langs["vi-VN"]["speechModel"] == "nova-3-general"
+
+    app = create_app(
+        db_path=tmp_path / "live_harden.db",
+        env_override={"LLM_PROVIDER": "deterministic", "PUBLIC_BASE_URL": "https://example.onrender.com"},
+        seed_demo=True,
+    )
+    with TestClient(app) as client:
+        # 2. Clean goodbye or normal hangup on /twiml/fallback?stage=retry MUST return <Hangup/> (never reconnect!)
+        clean_bye = client.post(
+            "/twiml/fallback",
+            params={"stage": "retry"},
+            data={"SessionStatus": "ended", "HandoffData": "goodbye:locked=2"},
+        )
+        assert clean_bye.status_code == 200
+        assert "<Hangup" in clean_bye.text
+        assert "<ConversationRelay" not in clean_bye.text
+
+        clean_completed = client.post(
+            "/twiml/fallback",
+            params={"stage": "retry"},
+            data={"SessionStatus": "completed", "CallStatus": "completed"},
+        )
+        assert clean_completed.status_code == 200
+        assert "<Hangup" in clean_completed.text
+
+        # 3. Real Twilio provider error (ErrorCode=64101) DOES fail over to backup Google STT + Amazon Polly with echo filter
+        err_failover = client.post(
+            "/twiml/fallback",
+            params={"stage": "retry"},
+            data={"SessionStatus": "failed", "ErrorCode": "64101"},
+        )
+        assert err_failover.status_code == 200
+        assert "<ConversationRelay" in err_failover.text
+        assert 'echoPromptFiltering="true"' in err_failover.text
+        assert 'transcriptionProvider="google"' in err_failover.text
+
+        # 4. Dashboard HTML exposes New Call reset button cleanly
+        home_html = client.get("/").text
+        assert 'id="reset-session-btn"' in home_html
+

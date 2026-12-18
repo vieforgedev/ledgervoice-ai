@@ -124,6 +124,8 @@ const UI_I18N = {
     dtmf_3: "DTMF 3 · vi-VN",
     dtmf_4: "DTMF 4 · es-US",
     btn_interrupt: "Barge-In Interrupt",
+    btn_new_call: "New Call",
+    toast_session_reset: "Started a clean call session (confirmed SHA-256 ledger unchanged).",
     tts_toggle: "Speak AI Reply",
     irs_heading: "2026 OBBBA Form 1099-NEC Tracker",
     irs_sub: "Federal $2,000 reporting threshold · Due Feb 1, 2027 · Auto W-9 reminder",
@@ -284,6 +286,8 @@ const UI_I18N = {
     dtmf_3: "Phím 3 · Tiếng Việt",
     dtmf_4: "Phím 4 · Tiếng TBN",
     btn_interrupt: "Ngắt Lời Giữa Câu",
+    btn_new_call: "Cuộc Gọi Mới",
+    toast_session_reset: "Đã mở cuộc gọi thử mới (sổ SHA-256 đã khóa vẫn giữ nguyên).",
     tts_toggle: "Đọc To Câu Trả Lời AI",
     irs_heading: "Theo Dõi Nhà Thầu 1099-NEC (Luật 2026)",
     irs_sub: "Ngưỡng liên bang $2,000 · Hạn nộp 01/02/2027 · Tự nhắc thu mẫu W-9",
@@ -444,6 +448,8 @@ const UI_I18N = {
     dtmf_3: "DTMF 3 · vi-VN",
     dtmf_4: "DTMF 4 · es-US",
     btn_interrupt: "Interrumpir (Barge-In)",
+    btn_new_call: "Nueva Llamada",
+    toast_session_reset: "Sesión de llamada reiniciada (el libro SHA-256 sellado sigue intacto).",
     tts_toggle: "Leer Respuesta IA",
     irs_heading: "Monitor Formulario 1099-NEC OBBBA 2026",
     irs_sub: "Umbral federal $2,000 · Vence 1 Feb 2027 · Aviso automático W-9",
@@ -734,6 +740,7 @@ const els = {
   micBtn: document.getElementById("mic-btn"),
   micBtnText: document.getElementById("mic-btn-text"),
   interruptBtn: document.getElementById("interrupt-btn"),
+  resetSessionBtn: document.getElementById("reset-session-btn"),
   ttsCheckbox: document.getElementById("tts-checkbox"),
   vendor1099List: document.getElementById("vendor-1099-list"),
   ledgerCountBadge: document.getElementById("ledger-count-badge"),
@@ -1474,7 +1481,7 @@ async function sendSimulatorTurn(payload, callerLabel) {
     if (data.active_lang) {
       setActiveLangUI(data.active_lang);
     }
-    if (data.reply) {
+    if (data.reply && payload.action !== "reset") {
       const verdict = data.meta && data.meta.verdict ? data.meta.verdict.verdict : "";
       const isBlocked = verdict === "REJECT_FRAUD" || (data.meta && data.meta.source === "blocked_injection");
       const latencyTxt = data.meta && typeof data.meta.latency_ms === "number" ? ` · ${data.meta.latency_ms}ms` : "";
@@ -1574,6 +1581,9 @@ function connectDashboardWS() {
     ws.addEventListener("message", (evt) => {
       try {
         const msg = JSON.parse(evt.data);
+        if (msg.type === "ping") {
+          return;
+        }
         if (msg.overview) {
           renderOverview(msg.overview);
         }
@@ -1636,10 +1646,17 @@ function updateMicButtonUI() {
   }
 }
 
-function stopContinuousMic() {
+function clearMicPendingBuffer() {
+  window.clearTimeout(state.micSilenceTimer);
+  state.micSilenceTimer = null;
+  state.micBuffer = "";
+}
+
+function stopContinuousMic(flushLeftover = true) {
   state.micActive = false;
   state.micPausedForTts = false;
   window.clearTimeout(state.micSilenceTimer);
+  state.micSilenceTimer = null;
   if (state.micRecognition) {
     try {
       state.micRecognition.stop();
@@ -1648,7 +1665,7 @@ function stopContinuousMic() {
     }
     state.micRecognition = null;
   }
-  const leftover = state.micBuffer.trim();
+  const leftover = flushLeftover ? state.micBuffer.trim() : "";
   state.micBuffer = "";
   updateMicButtonUI();
   if (leftover) {
@@ -1865,6 +1882,7 @@ function bindEvents() {
       const key = btn.dataset.scenario;
       const sc = DEMO_SCENARIOS[key];
       if (!sc) return;
+      clearMicPendingBuffer();
       setActiveLangUI(sc.lang);
       els.simInput.value = sc.text;
       sendSimulatorTurn({ action: "prompt", text: sc.text, lang: sc.lang }, sc.text);
@@ -1875,18 +1893,32 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       const digit = btn.dataset.digit;
       if (!digit) return;
+      clearMicPendingBuffer();
       sendSimulatorTurn({ action: "dtmf", digit }, t("dtmf_pressed_label", { digit }));
     });
   });
 
   els.interruptBtn.addEventListener("click", () => {
+    clearMicPendingBuffer();
     sendSimulatorTurn({ action: "interrupt", text: "Caller interrupted read-back" }, t("interrupt_signal_label"));
   });
+
+  if (els.resetSessionBtn) {
+    els.resetSessionBtn.addEventListener("click", async () => {
+      stopContinuousMic(false);
+      els.simInput.value = "";
+      state.transcriptItems = [];
+      renderTranscript();
+      await sendSimulatorTurn({ action: "reset" }, "");
+      showToast(t("toast_session_reset"));
+    });
+  }
 
   els.simForm.addEventListener("submit", (evt) => {
     evt.preventDefault();
     const text = els.simInput.value.trim();
     if (!text) return;
+    clearMicPendingBuffer();
     els.simInput.value = "";
     sendSimulatorTurn({ action: "prompt", text, lang: state.activeLang }, text);
   });
