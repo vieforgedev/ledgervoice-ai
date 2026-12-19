@@ -245,7 +245,7 @@ def test_twilio_production_flags_fallback_retry_and_web_batch_w9_endpoints(tmp_p
     root = ET.fromstring(twiml)  # noqa: S314
     relay = root.find("./Connect/ConversationRelay")
     assert relay is not None
-    assert relay.attrib["welcomeGreetingInterruptible"] == "dtmf"
+    assert relay.attrib["welcomeGreetingInterruptible"] == "any"
     assert "4 for Spanish" in relay.attrib["welcomeGreeting"]
 
     app = create_app(

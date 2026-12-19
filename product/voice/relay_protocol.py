@@ -58,8 +58,8 @@ DEFAULT_DOMAIN_HINTS = (
     "invoice,subtotal,confirm,cancel,repeat,undo,goodbye"
 )
 DEFAULT_WELCOME_GREETING = (
-    "Hi, this is LedgerVoice AI, your automated bookkeeping assistant. "
-    "This call is logged for audit verification. Speak your bills or sales, press 3 for Vietnamese, or 4 for Spanish."
+    "LedgerVoice AI, your automated bookkeeping assistant. "
+    "Call logged. Speak your bills or sales, press 3 for Vietnamese, or 4 for Spanish."
 )
 DEFAULT_VI_TTS_PROVIDER = "google"
 DEFAULT_VI_TTS_VOICE = "vi-VN-Wavenet-A"
@@ -356,7 +356,7 @@ def build_conversation_relay_twiml(
         f"  {connect_open}\n"
         f'    <ConversationRelay url="{url_safe}" '
         f'welcomeGreeting="{greeting_safe}" '
-        'welcomeGreetingInterruptible="dtmf" '
+        'welcomeGreetingInterruptible="any" '
         f'applicationReconnect="{reconnect_attr}" '
         'interruptSensitivity="low" '
         'ignoreBackchannel="true" '
@@ -605,15 +605,15 @@ class ConversationRelaySession:
             cur = str(self.confirmed_in_call[-1].get("currency", "USD"))
             tot_str = format_money_for_speech(locked_tot, cur)
             bye = {
-                "en-US": f"All set! Locked {locked_cnt} entr{'ies' if locked_cnt > 1 else 'y'} totaling {tot_str} on your SHA-256 ledger. Have a great day!",
-                "es-US": f"¡Listo! Sellamos {locked_cnt} registro{'s' if locked_cnt > 1 else ''} por {tot_str} en su libro SHA-256. ¡Buen día!",
-                "vi-VN": f"Xong xuôi! Đã khóa {locked_cnt} mục tổng {tot_str} vào sổ SHA-256 của bạn. Chúc bạn một ngày tốt lành!",
+                "en-US": f"All set! Locked {locked_cnt} entr{'ies' if locked_cnt > 1 else 'y'} totaling {tot_str} on your verified ledger. Have a great day!",
+                "es-US": f"¡Listo! Sellamos {locked_cnt} registro{'s' if locked_cnt > 1 else ''} por {tot_str} en su libro verificado. ¡Buen día!",
+                "vi-VN": f"Xong xuôi! Đã khóa {locked_cnt} mục tổng {tot_str} vào sổ kiểm toán bảo mật của bạn. Chúc bạn một ngày tốt lành!",
             }[self.active_lang]
         else:
             bye = {
-                "en-US": "Thanks for calling LedgerVoice AI. Your SHA-256 books are safe. Goodbye!",
-                "es-US": "Gracias por llamar a LedgerVoice AI. Sus libros SHA-256 están seguros. ¡Adiós!",
-                "vi-VN": "Cảm ơn bạn đã gọi LedgerVoice AI. Sổ SHA-256 của bạn đã an toàn. Tạm biệt!",
+                "en-US": "Thanks for calling LedgerVoice AI. Your verified ledger is safe. Goodbye!",
+                "es-US": "Gracias por llamar a LedgerVoice AI. Su libro verificado está seguro. ¡Adiós!",
+                "vi-VN": "Cảm ơn bạn đã gọi LedgerVoice AI. Sổ kiểm toán bảo mật của bạn đã an toàn. Tạm biệt!",
             }[self.active_lang]
         self.last_readback = bye
         self.record_assistant_turn(bye)
