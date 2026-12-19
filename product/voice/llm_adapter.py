@@ -607,7 +607,7 @@ class LowLatencyVoiceExtractor:
         payload: dict[str, Any] = {
             "model": target_cfg.model,
             "temperature": 0.0,
-            "max_tokens": 520,
+            "max_tokens": 1024,
             "response_format": {"type": "json_object"},
             "messages": messages,
         }
@@ -661,7 +661,7 @@ class LowLatencyVoiceExtractor:
         )
         gen_cfg: dict[str, Any] = {
             "temperature": 0.0,
-            "maxOutputTokens": 520,
+            "maxOutputTokens": 1024,
             "responseMimeType": "application/json",
         }
         if target_cfg.thinking_budget is not None:

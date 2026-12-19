@@ -354,3 +354,96 @@ def test_live_call_hardening_nova3_general_echo_filter_and_clean_goodbye_hangup(
         home_html = client.get("/").text
         assert 'id="reset-session-btn"' in home_html
 
+
+def test_llm_adapter_reserves_1024_tokens_for_multi_item_batches() -> None:
+    captured: list[dict[str, object]] = []
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        if "generationConfig" in body:
+            reply = {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "entries": [
+                                                {
+                                                    "entry_type": "EXPENSE",
+                                                    "merchant": "Minh Nail Tech",
+                                                    "claimed_total_minor": 35000,
+                                                    "currency": "USD",
+                                                    "payment_method": "zelle",
+                                                    "description": "Paid Minh $350 by Zelle",
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+            return httpx.Response(200, json=reply)
+        reply = {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "entries": [
+                                    {
+                                        "entry_type": "EXPENSE",
+                                        "merchant": "Home Depot",
+                                        "claimed_total_minor": 12000,
+                                        "currency": "USD",
+                                        "payment_method": "card",
+                                        "description": "Bought $120 supplies at Home Depot",
+                                    }
+                                ]
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+        return httpx.Response(200, json=reply)
+
+    transport = httpx.MockTransport(_mock_handler)
+    gemini_ext = LowLatencyVoiceExtractor(
+        LLMConfig(
+            provider="gemini",
+            api_key="test-key-synthetic",
+            model="gemini-3.1-flash-lite-preview",
+            base_url="https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-preview:generateContent",
+            thinking_budget=0,
+        ),
+        transport=transport,
+    )
+    groq_ext = LowLatencyVoiceExtractor(
+        LLMConfig(
+            provider="groq",
+            api_key="test-key-synthetic",
+            model="qwen/qwen3.8-27b",
+            base_url=GROQ_CHAT_URL,
+        ),
+        transport=transport,
+    )
+
+    async def _run() -> None:
+        r1 = await gemini_ext.extract("Paid Minh 350 by Zelle", call_sid="CA_TEST_1024", turn_id="t1", active_lang="en-US")
+        r2 = await groq_ext.extract("Bought 120 at Home Depot", call_sid="CA_TEST_1024", turn_id="t2", active_lang="en-US")
+        assert r1.source == "llm:gemini"
+        assert r2.source == "llm:groq"
+
+    asyncio.run(_run())
+    assert len(captured) == 2
+    gen_cfg = captured[0]["generationConfig"]
+    assert isinstance(gen_cfg, dict) and int(gen_cfg["maxOutputTokens"]) >= 1024
+    assert int(captured[1]["max_tokens"]) >= 1024  # type: ignore[arg-type]
+
+
