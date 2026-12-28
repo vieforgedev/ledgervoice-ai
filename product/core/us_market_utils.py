@@ -263,6 +263,59 @@ def detect_payment_method(text: str) -> str:
     return "unspecified"
 
 
+EXEMPT_RETAIL_C_CORP_VENDORS = frozenset(
+    {
+        "home depot",
+        "the home depot",
+        "lowes",
+        "lowe's",
+        "ace hardware",
+        "harbor freight",
+        "menards",
+        "costco",
+        "walmart",
+        "target",
+        "amazon",
+        "sam's club",
+        "sams club",
+        "shell",
+        "chevron",
+        "exxon",
+        "mobil",
+        "bp",
+        "sunoco",
+        "valero",
+        "pilot",
+        "pilot flying j",
+        "loves",
+        "love's",
+        "autozone",
+        "oreilly",
+        "o'reilly",
+        "napa",
+        "staples",
+        "office depot",
+        "best buy",
+        "starbucks",
+        "mcdonalds",
+        "mcdonald's",
+        "usps",
+        "ups",
+        "fedex",
+    }
+)
+
+
+def is_1099_nec_exempt_retail_vendor(merchant: str) -> bool:
+    """Return True if merchant is a well-known U.S. retail/fuel C-Corp goods vendor (exempt from 1099-NEC)."""
+    key = canonical_merchant_key(merchant or "")
+    if not key:
+        return False
+    if key in EXEMPT_RETAIL_C_CORP_VENDORS:
+        return True
+    return any(key.startswith(f"{v} ") or key == v for v in EXEMPT_RETAIL_C_CORP_VENDORS)
+
+
 def is_1099_nec_eligible_rail(payment_method: str) -> bool:
     """Return True if payment rail is reportable on Form 1099-NEC (False for 1099-K card/TPSO)."""
     norm = (payment_method or "unspecified").strip().lower()
@@ -280,6 +333,8 @@ def detect_entity_and_special_1099(text: str, merchant: str = "") -> tuple[str, 
         entity_type = "c_corp"
     elif _CORP_RE.search(combined):
         entity_type = "corp"
+    elif is_1099_nec_exempt_retail_vendor(merchant):
+        entity_type = "c_corp"
     elif re.search(r"\bl\.?l\.?c\.?\b", combined):
         entity_type = "llc"
     else:

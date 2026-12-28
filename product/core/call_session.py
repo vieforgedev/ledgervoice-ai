@@ -24,6 +24,7 @@ from product.core.models import VoiceLedgerEntry, VoiceLineItem, compute_tax_min
 from product.core.us_market_utils import (
     canonical_merchant_key,
     is_1099_nec_eligible_rail,
+    is_1099_nec_exempt_retail_vendor,
     us_local_tax_year,
 )
 
@@ -461,7 +462,11 @@ class CallLedgerStore:
                     "notes": str(payload.get("notes", "")),
                     "items": payload.get("items", []),
                     "payment_method": pm,
-                    "irs_1099_eligible": is_1099_nec_eligible_rail(pm) and str(row["entry_type"]).upper() == "EXPENSE",
+                    "irs_1099_eligible": (
+                        is_1099_nec_eligible_rail(pm)
+                        and str(row["entry_type"]).upper() == "EXPENSE"
+                        and not is_1099_nec_exempt_retail_vendor(str(row["merchant"]))
+                    ),
                     "business_purpose": str(payload.get("business_purpose", "")),
                     "tip_minor": int(payload.get("tip_minor", 0) or 0),
                     "retainage_minor": int(payload.get("retainage_minor", 0) or 0),
@@ -498,6 +503,8 @@ class CallLedgerStore:
                 payload = {}
             pm = str(payload.get("payment_method", "unspecified"))
             if not is_1099_nec_eligible_rail(pm):
+                continue
+            if is_1099_nec_exempt_retail_vendor(str(row["merchant"])):
                 continue
             key = canonical_merchant_key(str(row["normalized_merchant"]))
             bucket = agg.setdefault(

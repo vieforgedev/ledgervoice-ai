@@ -200,6 +200,7 @@ class ServerRuntime:
     ws_ping_interval_s: int = 25
     max_tts_chars: int = DEFAULT_MAX_TTS_CHARS
     turn_timeout_s: float = DEFAULT_VOICE_TIMEOUT_S
+    prompt_coalesce_s: float = 0.0
     sessions: dict[str, ConversationRelaySession] = field(default_factory=dict)
     live_sockets: dict[str, WebSocket] = field(default_factory=dict)
 
@@ -583,15 +584,6 @@ async def _process_prompt_async(
         {"event": "prompt", "turn_id": turn_id, "lang": session.active_lang, "text": transcript}
     )
 
-    # Emit immediate preemptible streaming ack before remote LLM RTT (U07)
-    if on_stream_ack is not None and runtime.extractor.config.is_remote_enabled:
-        ack_token = {
-            "en-US": "Checking. ",
-            "es-US": "Verificando. ",
-            "vi-VN": "Đang kiểm tra. ",
-        }.get(session.active_lang, "Checking. ")
-        await on_stream_ack({"type": "text", "token": ack_token, "last": False, "preemptible": True})
-
     # Merge remembered partial vendor slot from prior turn when caller spoke merchant then paused (U09)
     extract_input = transcript
     if session.pending_partial and any(ch.isdigit() for ch in transcript):
@@ -603,7 +595,7 @@ async def _process_prompt_async(
 
     history_before = tuple(session.conversation_history)
     session.record_user_turn(transcript)
-    extraction = await runtime.extractor.extract(
+    extract_coro = runtime.extractor.extract(
         extract_input,
         call_sid=session.call_sid or "CA_SIMULATED_001",
         turn_id=turn_id,
@@ -612,6 +604,21 @@ async def _process_prompt_async(
         has_w9_on_file=session.has_w9_on_file,
         conversation_history=history_before,
     )
+    # Only emit a single subtle filler if remote LLM genuinely stalls past 1.35s
+    # (prevents robotic "Checking." spam on normal sub-second turns).
+    if on_stream_ack is not None and runtime.extractor.config.is_remote_enabled:
+        extract_task = asyncio.create_task(extract_coro)
+        done, _ = await asyncio.wait({extract_task}, timeout=1.35)
+        if not done:
+            ack_token = {
+                "en-US": "One moment. ",
+                "es-US": "Un momento. ",
+                "vi-VN": "Chờ chút nhé. ",
+            }.get(session.active_lang, "One moment. ")
+            await on_stream_ack({"type": "text", "token": ack_token, "last": False, "preemptible": True})
+        extraction = await extract_task
+    else:
+        extraction = await extract_coro
 
     parsed_batch = extraction.all_parsed
     if not parsed_batch:
@@ -742,6 +749,11 @@ def create_app(
         ws_ping_interval_s=25,
         max_tts_chars=max_chars,
         turn_timeout_s=llm_cfg.timeout_s,
+        prompt_coalesce_s=(
+            min(2.0, max(0.0, int(env["LEDGERVOICE_PROMPT_COALESCE_MS"]) / 1000.0))
+            if env.get("LEDGERVOICE_PROMPT_COALESCE_MS", "").strip().isdigit()
+            else (0.55 if llm_cfg.is_remote_enabled else 0.0)
+        ),
     )
 
     app = FastAPI(
@@ -1100,6 +1112,8 @@ def create_app(
         await websocket.accept()
         session: ConversationRelaySession | None = None
         active_prompt_task: asyncio.Task[None] | None = None
+        partial_prompt_chunks: list[str] = []
+        coalesce_turn_chunks: list[str] = []
 
         async def _cancel_inflight() -> None:
             nonlocal active_prompt_task
@@ -1109,10 +1123,23 @@ def create_app(
                     await active_prompt_task
             active_prompt_task = None
 
-        async def _run_prompt_and_stream(sess: ConversationRelaySession, msg: Mapping[str, Any]) -> None:
+        async def _run_prompt_and_stream(
+            sess: ConversationRelaySession,
+            msg: Mapping[str, Any],
+            *,
+            coalesce_delay_s: float = 0.0,
+        ) -> None:
             sent_open_ack = False
             sent_final_text = False
             try:
+                if coalesce_delay_s > 0.0:
+                    await asyncio.sleep(coalesce_delay_s)
+                merged_chunks = list(coalesce_turn_chunks)
+                coalesce_turn_chunks.clear()
+                effective_msg: dict[str, Any] = dict(msg)
+                if merged_chunks:
+                    effective_msg["voicePrompt"] = " ".join(merged_chunks).strip()
+
                 async def _emit_ack(ack_frame: dict[str, Any]) -> None:
                     nonlocal sent_open_ack
                     sent_open_ack = True
@@ -1121,7 +1148,7 @@ def create_app(
                 frames, _ = await _process_prompt_async(
                     runtime,
                     sess,
-                    msg,
+                    effective_msg,
                     on_stream_ack=_emit_ack,
                 )
                 for frame in frames:
@@ -1187,6 +1214,8 @@ def create_app(
 
                 if msg_type == "interrupt":
                     await _cancel_inflight()
+                    partial_prompt_chunks.clear()
+                    coalesce_turn_chunks.clear()
                     session.handle_message(message)
                     await runtime.hub.publish(
                         "barge_in_interrupt",
@@ -1200,6 +1229,8 @@ def create_app(
 
                 if msg_type == "dtmf":
                     await _cancel_inflight()
+                    partial_prompt_chunks.clear()
+                    coalesce_turn_chunks.clear()
                     session.last_commit_result = None
                     dtmf_frames = session.handle_message(message)
                     for frame in dtmf_frames:
@@ -1240,8 +1271,25 @@ def create_app(
                     continue
 
                 if msg_type == "prompt":
+                    raw_chunk = str(message.get("voicePrompt", "")).strip()
+                    if message.get("last") is False:
+                        if raw_chunk:
+                            partial_prompt_chunks.append(raw_chunk)
+                        continue
+                    combined_parts = [*partial_prompt_chunks, raw_chunk] if raw_chunk else list(partial_prompt_chunks)
+                    partial_prompt_chunks.clear()
+                    full_chunk = " ".join(p for p in combined_parts if p).strip()
+                    if not full_chunk:
+                        continue
+                    coalesce_turn_chunks.append(full_chunk)
                     await _cancel_inflight()
-                    active_prompt_task = asyncio.create_task(_run_prompt_and_stream(session, message))
+                    active_prompt_task = asyncio.create_task(
+                        _run_prompt_and_stream(
+                            session,
+                            message,
+                            coalesce_delay_s=runtime.prompt_coalesce_s,
+                        )
+                    )
                     continue
 
         except WebSocketDisconnect:

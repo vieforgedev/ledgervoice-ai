@@ -36,6 +36,7 @@ from product.core.us_audit_rules import (
     parse_spoken_entry_deterministic,
 )
 from product.core.us_market_utils import (
+    canonical_merchant_key,
     detect_payment_method,
     format_code_for_tts,
     is_1099_nec_eligible_rail,
@@ -67,7 +68,12 @@ ALLOWED_VI_TTS_PROVIDERS = frozenset({"google", "elevenlabs"})
 _FORBIDDEN_VI_VOICE_TOKENS = ("multilingual_v2", "multilingual-v2", "multilingual v2")
 MAX_CONVERSATION_HISTORY = 12
 MAX_PENDING_QUEUE_ITEMS = 20
+DUPLICATE_ENTRY_WINDOW_S = 45.0
 DTMF_DEBOUNCE_S = 0.25
+_EXPLICIT_REPEAT_RE = re.compile(
+    r"\b(?:another|second|again|duplicate|one more|two of|thêm một|lần nữa|cái nữa|otro|otra vez|segundo)\b",
+    re.IGNORECASE,
+)
 
 _CONFIRM_WORDS = frozenset(
     {
@@ -468,6 +474,7 @@ class ConversationRelaySession:
     pending_entry: VoiceLedgerEntry | None = None
     pending_verdict: USAuditVerdict | None = None
     pending_queue: list[tuple[VoiceLedgerEntry, USAuditVerdict]] = field(default_factory=list)
+    pending_dedupe_ts: dict[tuple[str, int, str, str], float] = field(default_factory=dict)
     pending_partial: dict[str, str] | None = None
     confirmed_in_call: list[dict[str, Any]] = field(default_factory=list)
     last_readback: str = ""
@@ -915,6 +922,7 @@ class ConversationRelaySession:
 
         batch = list(self.pending_queue)
         self.pending_queue.clear()
+        self.pending_dedupe_ts.clear()
         self._sync_pending_head()
         self.pending_partial = None
         self.last_readback = ""
@@ -1008,6 +1016,7 @@ class ConversationRelaySession:
         had_pending = len(self.pending_queue) > 0
         cleared_count = len(self.pending_queue)
         self.pending_queue.clear()
+        self.pending_dedupe_ts.clear()
         self._sync_pending_head()
         self.pending_partial = None
         self.last_readback = ""
@@ -1051,6 +1060,57 @@ class ConversationRelaySession:
         )
         return audit_voice_entry(entry, full_ctx)
 
+    def _dedupe_key(self, entry: VoiceLedgerEntry, verdict: USAuditVerdict) -> tuple[str, int, str, str]:
+        return (
+            canonical_merchant_key(entry.normalized_merchant),
+            int(verdict.computed_total_minor),
+            entry.currency.upper(),
+            entry.entry_type.upper(),
+        )
+
+    def _find_recent_duplicate_index(
+        self,
+        entry: VoiceLedgerEntry,
+        verdict: USAuditVerdict,
+    ) -> int | None:
+        """Return index of matching recent queued item to prevent duplicate staging on repeated speech."""
+        if _EXPLICIT_REPEAT_RE.search(entry.notes or ""):
+            return None
+        key = self._dedupe_key(entry, verdict)
+        prev_ts = self.pending_dedupe_ts.get(key)
+        now = self.clock()
+        if prev_ts is None or (now - prev_ts) > DUPLICATE_ENTRY_WINDOW_S:
+            return None
+        for idx, (queued_e, queued_v) in enumerate(self.pending_queue):
+            if self._dedupe_key(queued_e, queued_v) == key:
+                return idx
+        return None
+
+    def _format_queued_items_list(self, max_named: int = 3) -> str:
+        """Format queued items concisely for natural human read-back."""
+        parts: list[str] = []
+        shown = self.pending_queue[:max_named]
+        for e, v in shown:
+            amt = format_money_for_speech(v.computed_total_minor, e.currency)
+            if self.active_lang == "vi-VN":
+                parts.append(f"{e.merchant} {amt}")
+            elif self.active_lang == "es-US":
+                parts.append(f"{amt} para {e.merchant}")
+            else:
+                parts.append(f"{amt} for {e.merchant}")
+        extra = len(self.pending_queue) - len(shown)
+        if extra > 0:
+            if self.active_lang == "vi-VN":
+                parts.append(f"và {extra} khoản nữa")
+            elif self.active_lang == "es-US":
+                parts.append(f"y {extra} más")
+            else:
+                parts.append(f"and {extra} more")
+        if len(parts) == 2 and extra == 0:
+            joiner = " và " if self.active_lang == "vi-VN" else (" y " if self.active_lang == "es-US" else ", and ")
+            return joiner.join(parts)
+        return ", ".join(parts)
+
     def _build_batch_continuation_speech(
         self,
         latest_entry: VoiceLedgerEntry,
@@ -1058,11 +1118,12 @@ class ConversationRelaySession:
         *,
         added_count: int = 1,
     ) -> str:
-        """Build warm, connected multi-item summary when >= 2 items are queued in this call."""
+        """Build warm, conversational multi-item read-back listing recorded items clearly."""
         cnt = len(self.pending_queue)
         cur = latest_entry.currency
         running_total = format_money_for_speech(self._pending_queue_total_minor(cur), cur)
         latest_amt = format_money_for_speech(latest_verdict.computed_total_minor, cur)
+        items_list = self._format_queued_items_list(max_named=3)
         codes = {f.code for f in latest_verdict.findings}
         alert_bits: list[str] = []
         if "IRS_1099_NEC_EXCEEDED_NO_W9" in codes:
@@ -1092,24 +1153,42 @@ class ConversationRelaySession:
         alert_txt = (" " + " ".join(alert_bits)) if alert_bits else ""
         if added_count > 1:
             msg = {
-                "en-US": f"Got all {added_count} items ({cnt} total queued, {running_total}).{alert_txt} Keep going, or press 1 to lock all {cnt}.",
-                "es-US": f"Anotados los {added_count} puntos ({cnt} en total, {running_total}).{alert_txt} Siga dictando o presione 1 para sellar todos.",
-                "vi-VN": f"Đã ghi gom {added_count} mục (tổng {cnt} mục là {running_total}).{alert_txt} Đọc tiếp hoặc bấm phím 1 chốt cả {cnt}.",
+                "en-US": (
+                    f"Let me see if I got this right — {cnt} items queued totaling {running_total}: "
+                    f"{items_list}.{alert_txt} Tell me if anything is off, or press 1 to lock."
+                ),
+                "es-US": (
+                    f"Déjeme confirmar — {cnt} registros por {running_total}: "
+                    f"{items_list}.{alert_txt} Dígame si algo está mal o presione 1."
+                ),
+                "vi-VN": (
+                    f"Để em đọc lại nhé — {cnt} khoản tổng {running_total}: "
+                    f"{items_list}.{alert_txt} Sai đâu anh báo sửa hoặc bấm phím 1 chốt."
+                ),
             }[self.active_lang]
         else:
             msg = {
-                "en-US": f"Added item {cnt}, {latest_entry.merchant}: {latest_amt}. {cnt} items queued totaling {running_total}.{alert_txt} Next item, or press 1 to lock all.",
-                "es-US": f"Agregado punto {cnt}, {latest_entry.merchant}: {latest_amt}. {cnt} suman {running_total}.{alert_txt} Siga o presione 1 para sellar todo.",
-                "vi-VN": f"Đã thêm mục {cnt}, {latest_entry.merchant}: {latest_amt}. Tổng {cnt} mục là {running_total}.{alert_txt} Đọc tiếp hoặc bấm phím 1 chốt hết.",
+                "en-US": (
+                    f"Added {latest_amt} for {latest_entry.merchant}. {cnt} items queued totaling {running_total}: "
+                    f"{items_list}.{alert_txt} Tell me if anything is off, or press 1 to lock."
+                ),
+                "es-US": (
+                    f"Agregado {latest_amt} para {latest_entry.merchant}. {cnt} registros por {running_total}: "
+                    f"{items_list}.{alert_txt} Dígame si algo está mal o presione 1."
+                ),
+                "vi-VN": (
+                    f"Đã thêm {latest_entry.merchant} {latest_amt}. {cnt} khoản tổng {running_total}: "
+                    f"{items_list}.{alert_txt} Sai đâu báo sửa hoặc bấm phím 1 chốt."
+                ),
             }[self.active_lang]
-        return sanitize_for_tts(msg)
+        return sanitize_for_tts(msg, max_chars=260)
 
     def audit_and_stage_entry(
         self,
         entry: VoiceLedgerEntry,
         base_ctx: USContext,
     ) -> tuple[USAuditVerdict, list[dict[str, Any]]]:
-        """Run deterministic U.S. audit on one entry, append to pending queue, and emit connected Read-Back."""
+        """Run deterministic U.S. audit on one entry, dedupe recent repeats, append to queue, and emit Read-Back."""
         verdict = self._evaluate_entry(entry, base_ctx)
         self.pending_partial = None
 
@@ -1122,10 +1201,38 @@ class ConversationRelaySession:
             is_bec = "BEC_BANK_CHANGE_SIGNAL" in codes
             return verdict, stream_text_frames(readback, interruptible=False if is_bec else None)
 
+        dup_idx = self._find_recent_duplicate_index(entry, verdict)
+        if dup_idx is not None:
+            existing_e, existing_v = self.pending_queue[dup_idx]
+            if existing_e.payment_method == "unspecified" and entry.payment_method != "unspecified":
+                updated_e = replace(existing_e, payment_method=entry.payment_method)
+                updated_v = self._evaluate_entry(updated_e, base_ctx)
+                self.pending_queue[dup_idx] = (updated_e, updated_v)
+                self._sync_pending_head()
+                amt_str = format_money_for_speech(updated_v.computed_total_minor, updated_e.currency)
+                readback = {
+                    "en-US": f"Got it, updated {updated_e.merchant} ({amt_str}) to {entry.payment_method} without duplicating. Keep going, or press 1 to lock.",
+                    "es-US": f"Listo, actualicé {updated_e.merchant} ({amt_str}) a {entry.payment_method} sin duplicar. Siga o presione 1.",
+                    "vi-VN": f"Đã cập nhật {updated_e.merchant} ({amt_str}) sang {entry.payment_method}, không ghi trùng. Đọc tiếp hoặc bấm phím 1.",
+                }[self.active_lang]
+                self.last_readback = sanitize_for_tts(readback)
+                self.record_assistant_turn(self.last_readback)
+                return updated_v, stream_text_frames(self.last_readback)
+            amt_str = format_money_for_speech(existing_v.computed_total_minor, existing_e.currency)
+            readback = {
+                "en-US": f"I already have {amt_str} for {existing_e.merchant} on your list, so I skipped the duplicate. Keep going, or press 1 to lock it in.",
+                "es-US": f"Ya tengo {amt_str} para {existing_e.merchant} en su lista, evité el duplicado. Siga o presione 1 para guardar.",
+                "vi-VN": f"Em đã có khoản {existing_e.merchant} {amt_str} trong danh sách rồi nên không ghi trùng. Anh đọc tiếp hoặc bấm phím 1 để khóa.",
+            }[self.active_lang]
+            self.last_readback = sanitize_for_tts(readback)
+            self.record_assistant_turn(self.last_readback)
+            return existing_v, stream_text_frames(self.last_readback)
+
         if len(self.pending_queue) < MAX_PENDING_QUEUE_ITEMS:
             self.pending_queue.append((entry, verdict))
         else:
             self.pending_queue[-1] = (entry, verdict)
+        self.pending_dedupe_ts[self._dedupe_key(entry, verdict)] = self.clock()
         self._sync_pending_head()
 
         if len(self.pending_queue) == 1:
@@ -1140,7 +1247,7 @@ class ConversationRelaySession:
         self,
         parsed_items: Sequence[tuple[VoiceLedgerEntry, USContext]],
     ) -> tuple[USAuditVerdict, list[dict[str, Any]]]:
-        """Audit and stage 1..N entries extracted from a single multi-item utterance without losing any item."""
+        """Audit and stage 1..N entries extracted from a single multi-item utterance without losing or duplicating."""
         if not parsed_items:
             raise ValueError("parsed_items must not be empty")
         if len(parsed_items) == 1:
@@ -1148,6 +1255,7 @@ class ConversationRelaySession:
 
         self.pending_partial = None
         staged_count = 0
+        skipped_dups = 0
         last_entry = parsed_items[-1][0]
         last_verdict: USAuditVerdict | None = None
         blocked_verdict: USAuditVerdict | None = None
@@ -1159,8 +1267,14 @@ class ConversationRelaySession:
                 blocked_verdict = verdict
                 blocked_entry = entry
                 continue
+            dup_idx = self._find_recent_duplicate_index(entry, verdict)
+            if dup_idx is not None:
+                skipped_dups += 1
+                last_entry, last_verdict = self.pending_queue[dup_idx]
+                continue
             if len(self.pending_queue) < MAX_PENDING_QUEUE_ITEMS:
                 self.pending_queue.append((entry, verdict))
+                self.pending_dedupe_ts[self._dedupe_key(entry, verdict)] = self.clock()
                 staged_count += 1
             last_entry = entry
             last_verdict = verdict
@@ -1175,6 +1289,19 @@ class ConversationRelaySession:
             return blocked_verdict, stream_text_frames(readback, interruptible=False if is_bec else None)
 
         assert last_verdict is not None
+        if staged_count == 0 and skipped_dups > 0:
+            cnt = len(self.pending_queue)
+            readback = sanitize_for_tts(
+                {
+                    "en-US": f"Those items are already on your list ({cnt} queued) — no duplicates added. Keep going, or press 1 to lock them in.",
+                    "es-US": f"Esos registros ya están en su lista ({cnt} en cola), sin duplicados. Siga o presione 1 para guardar.",
+                    "vi-VN": f"Các khoản này đã có sẵn trong danh sách ({cnt} mục), em không ghi trùng. Đọc tiếp hoặc bấm phím 1 để khóa.",
+                }[self.active_lang]
+            )
+            self.last_readback = readback
+            self.record_assistant_turn(readback)
+            return last_verdict, stream_text_frames(readback)
+
         if len(self.pending_queue) == 1:
             readback = build_atc_readback(last_entry, last_verdict, lang=self.active_lang)
         else:

@@ -715,11 +715,20 @@ def build_atc_readback(
 
     alert_str = (" " + " ".join(alerts)) if alerts else ""
     if norm_lang == "es-US":
-        base = f"Confirmando {entry.merchant}: {spoken_total}.{alert_str} Presione 1 o diga confirmar."
+        base = (
+            f"Déjeme ver si lo anoté bien: {spoken_total} para {entry.merchant}.{alert_str} "
+            "Presione 1 para guardar o diga si algo está mal."
+        )
     elif norm_lang == "vi-VN":
-        base = f"Đọc chốt {entry.merchant}: {spoken_total}.{alert_str} Bấm phím 1 hoặc nói xác nhận."
+        base = (
+            f"Để em đọc lại nhé: {entry.merchant}, {spoken_total}.{alert_str} "
+            "Bấm phím 1 để khóa sổ hoặc báo nếu cần sửa."
+        )
     else:
-        base = f"Read-back for {entry.merchant}: {spoken_total}.{alert_str} Press 1 or say confirm."
+        base = (
+            f"Let me see if I got that right: {spoken_total} for {entry.merchant}.{alert_str} "
+            "Press 1 to lock it in, or tell me if anything is off."
+        )
     return sanitize_for_tts(base, max_chars=max_chars)
 
 
@@ -751,7 +760,7 @@ _SINGLE_AMOUNT_RE = re.compile(
     re.IGNORECASE,
 )
 _MERCHANT_AFTER_VERB_RE = re.compile(
-    r"\b(?:paid|pay|to|from|for|a|trả|cho)\s+([A-ZÀ-Ỹ][A-Za-zÀ-ỹ0-9'& -]{2,36}?)(?:\s+(?:\$|\d|for|por|tiền|giá|total)|[,.]|$)",
+    r"\b(?:paid|pay|to|from|at|for|en|a|trả|cho|ở|tại)\s+([A-ZÀ-Ỹ][A-Za-zÀ-ỹ0-9'& -]{2,36}?)(?:\s+(?:\$|\d|for|por|tiền|giá|total|by|via|with)|[,.]|$)",
     re.IGNORECASE,
 )
 
