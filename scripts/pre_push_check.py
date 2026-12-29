@@ -41,6 +41,7 @@ def _has_mod(py_exe: str, mod: str) -> bool:
     p = subprocess.run(  # noqa: S603
         [py_exe, "-c", f"import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({mod!r}) else 1)"],
         check=False,
+        timeout=30,
     )
     return p.returncode == 0
 
@@ -80,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for title, cmd in steps:
         print(f"[GATE] {title}...", flush=True)
-        rc = subprocess.run(cmd, cwd=str(REPO_ROOT), check=False).returncode  # noqa: S603
+        rc = subprocess.run(cmd, cwd=str(REPO_ROOT), check=False, timeout=300).returncode  # noqa: S603
         if rc != 0:
             print(f"[FAIL] {title} exited with {rc}", file=sys.stderr)
             return rc

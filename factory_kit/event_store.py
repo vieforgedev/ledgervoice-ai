@@ -447,36 +447,36 @@ class FactoryEventStore:
 
 
 def render_debt_roadmap_md(store: FactoryEventStore, *, project_id: str = "") -> str:
-    """Xuất bảng Sổ Nợ Hợp Đồng / Kỹ Thuật `DEBT_ROADMAP.md` đọc trong 15 giây."""
+    """Render concise English Contract & Technical Debt Roadmap (`DEBT_ROADMAP.md`)."""
     open_debts = store.list_debts(project_id=project_id, status="OPEN")
     closed_debts = store.list_debts(project_id=project_id, status="RESOLVED")
-    scope_txt = project_id if project_id else "TOÀN HỆ SINH THÁI"
+    scope_txt = project_id if project_id else "ALL PROJECTS"
     now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
     lines = [
-        f"# SỔ NỢ HỢP ĐỒNG & KỸ THUẬT (`DEBT_ROADMAP.md`) — {scope_txt}",
+        f"# Contract & Technical Debt Roadmap (`DEBT_ROADMAP.md`) — {scope_txt}",
         "",
-        f"- **Cập nhật lúc:** `{now_str}`",
-        f"- **Nợ đang mở:** `{len(open_debts)}` khoản | **Đã trả xong:** `{len(closed_debts)}` khoản",
+        f"- **Updated:** `{now_str}`",
+        f"- **Open Debts:** `{len(open_debts)}` | **Resolved:** `{len(closed_debts)}`",
         "",
-        "## 1. Danh sách nợ đang mở (Ưu tiên trả trong Nhịp Dọn Vườn 20%)",
+        "## 1. Open Debts (Prioritized for 20% Maintenance Cadence)",
     ]
     if not open_debts:
-        lines.append("- *(Trống — 0 khoản nợ mở, dây chuyền sạch!)*")
+        lines.append("- *(Empty — 0 open debts, pipeline clean!)*")
     else:
-        lines.append("| Mã nợ | Dự án | Mức độ | Loại nợ | Hạn trả | Mô tả ngắn |")
+        lines.append("| Debt ID | Project | Severity | Kind | Due | Summary |")
         lines.append("| :--- | :--- | :---: | :--- | :--- | :--- |")
         for d in open_debts:
             lines.append(
-                f"| `{d['debt_id']}` | `{d['project_id']}` | **{d['severity']}** | `{d['kind']}` | `{d['due_marker'] or 'Lô kế tiếp'}` | {d['title']} |"
+                f"| `{d['debt_id']}` | `{d['project_id']}` | **{d['severity']}** | `{d['kind']}` | `{d['due_marker'] or 'Next batch'}` | {d['title']} |"
             )
 
-    lines.extend(["", "## 2. Khoản nợ đã trả gần đây (Có bằng chứng kiểm thử)"])
+    lines.extend(["", "## 2. Recently Resolved Debts (Test-Verified)"])
     if not closed_debts:
-        lines.append("- *(Chưa có khoản nợ nào đóng)*")
+        lines.append("- *(No resolved debts recorded yet)*")
     else:
         for d in closed_debts[-10:]:
-            ev = d.get("test_evidence") or "đã xử lý"
-            lines.append(f"- `{d['debt_id']}` (`{d['project_id']}` · `{d['severity']}`): {d['title']} — bằng chứng: `{ev}`")
+            ev = d.get("test_evidence") or "verified"
+            lines.append(f"- `{d['debt_id']}` (`{d['project_id']}` · `{d['severity']}`): {d['title']} — evidence: `{ev}`")
     lines.append("")
     return "\n".join(lines)

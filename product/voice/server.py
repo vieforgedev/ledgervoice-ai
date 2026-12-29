@@ -32,7 +32,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from product.core.call_session import CallLedgerStore
-from product.core.twilio_security import validate_webhook_payload_size, verify_twilio_signature
+from product.core.twilio_security import (
+    sign_ws_relay_token,
+    validate_webhook_payload_size,
+    verify_twilio_signature,
+    verify_ws_relay_token,
+)
 from product.core.us_audit_rules import (
     SUPPORTED_VOICE_LANGUAGES,
     detect_bec_bank_change,
@@ -182,6 +187,10 @@ class VendorW9Request(BaseModel):
     has_w9: bool = True
 
 
+DEFAULT_MAX_SESSIONS = 128
+DEFAULT_SESSION_TTL_S = 3600.0
+
+
 @dataclass
 class ServerRuntime:
     """Mutable runtime container injected cleanly into the FastAPI app state."""
@@ -201,8 +210,32 @@ class ServerRuntime:
     max_tts_chars: int = DEFAULT_MAX_TTS_CHARS
     turn_timeout_s: float = DEFAULT_VOICE_TIMEOUT_S
     prompt_coalesce_s: float = 0.0
+    max_sessions: int = DEFAULT_MAX_SESSIONS
+    session_ttl_s: float = DEFAULT_SESSION_TTL_S
     sessions: dict[str, ConversationRelaySession] = field(default_factory=dict)
+    session_last_seen: dict[str, float] = field(default_factory=dict)
     live_sockets: dict[str, WebSocket] = field(default_factory=dict)
+
+    def _prune_sessions(self, *, now: float) -> None:
+        """Evict expired and LRU non-live sessions to keep memory strictly bounded."""
+        if self.session_ttl_s > 0:
+            expired = [
+                sid
+                for sid, ts in list(self.session_last_seen.items())
+                if (now - ts) > self.session_ttl_s and sid not in self.live_sockets
+            ]
+            for sid in expired:
+                self.sessions.pop(sid, None)
+                self.session_last_seen.pop(sid, None)
+
+        cap = max(1, int(self.max_sessions))
+        while len(self.sessions) >= cap:
+            evictable = [sid for sid in self.sessions if sid not in self.live_sockets]
+            if not evictable:
+                break
+            oldest_sid = min(evictable, key=lambda s: self.session_last_seen.get(s, 0.0))
+            self.sessions.pop(oldest_sid, None)
+            self.session_last_seen.pop(oldest_sid, None)
 
     def get_or_create_session(
         self,
@@ -212,8 +245,10 @@ class ServerRuntime:
         active_lang: str = "en-US",
     ) -> ConversationRelaySession:
         sid = call_sid.strip() or "CA_BROWSER_DEMO_001"
+        now = time.monotonic()
         session = self.sessions.get(sid)
         if session is None:
+            self._prune_sessions(now=now)
             norm_lang = active_lang if active_lang in SUPPORTED_VOICE_LANGUAGES else "en-US"
             session = ConversationRelaySession(
                 store=self.store,
@@ -228,6 +263,7 @@ class ServerRuntime:
             self.sessions[sid] = session
         elif caller_phone.strip() and not session.caller_phone:
             session.caller_phone = caller_phone.strip()
+        self.session_last_seen[sid] = now
         return session
 
     def overview_payload(self, *, caller_filter: str = "") -> dict[str, Any]:
@@ -754,6 +790,11 @@ def create_app(
             if env.get("LEDGERVOICE_PROMPT_COALESCE_MS", "").strip().isdigit()
             else (0.55 if llm_cfg.is_remote_enabled else 0.0)
         ),
+        max_sessions=(
+            min(2048, max(2, int(env["LEDGERVOICE_MAX_SESSIONS"])))
+            if env.get("LEDGERVOICE_MAX_SESSIONS", "").strip().isdigit()
+            else DEFAULT_MAX_SESSIONS
+        ),
     )
 
     app = FastAPI(
@@ -886,10 +927,36 @@ def create_app(
         )
         return Response(content=xml, media_type="application/xml")
 
+    async def _verify_twilio_webhook_request(request: Request) -> dict[str, str]:
+        body = await request.body()
+        if not validate_webhook_payload_size(body):
+            raise HTTPException(status_code=413, detail="Webhook body exceeds 64 KB safety limit")
+
+        sig_header = request.headers.get("x-twilio-signature", "")
+        params = dict(parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True))
+        verified = any(
+            verify_twilio_signature(
+                auth_token=runtime.twilio_auth_token,
+                url=candidate_url,
+                params=params,
+                provided_signature=sig_header,
+            )
+            for candidate_url in _candidate_webhook_urls(request, runtime.public_base_url)
+        )
+        if not verified:
+            raise HTTPException(status_code=403, detail="Invalid or missing X-Twilio-Signature")
+        return params
+
+    def _signed_twilio_ws_url(base_url: str) -> str:
+        ws_url = _http_to_ws_url(base_url, "/ws/twilio")
+        if runtime.twilio_auth_token.strip():
+            wst = sign_ws_relay_token(runtime.twilio_auth_token)
+            return f"{ws_url}?wst={wst}"
+        return ws_url
+
     @app.post("/twiml/fallback")
     async def twilio_voice_fallback(request: Request, stage: str = "") -> Response:
-        body = await request.body()
-        params = dict(parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True))
+        params = await _verify_twilio_webhook_request(request)
         session_status = params.get("SessionStatus", "").strip().lower()
         call_status = params.get("CallStatus", "").strip().lower()
         error_code = (params.get("ErrorCode", "") or params.get("ErrorMessage", "")).strip()
@@ -907,7 +974,7 @@ def create_app(
         # On first ConversationRelay provider failure (stage=retry), fail over once to backup STT/TTS (U02)
         if stage.strip().lower() == "retry":
             base_url = _resolve_public_base_url(request, runtime.public_base_url)
-            ws_url = _http_to_ws_url(base_url, "/ws/twilio")
+            ws_url = _signed_twilio_ws_url(base_url)
             retry_xml = build_fallback_relay_twiml(
                 ws_url,
                 terminal_action_url=f"{base_url}/twiml/fallback",
@@ -926,28 +993,10 @@ def create_app(
 
     @app.post("/twiml")
     async def twilio_voice_webhook(request: Request) -> Response:
-        body = await request.body()
-        if not validate_webhook_payload_size(body):
-            raise HTTPException(status_code=413, detail="Webhook body exceeds 64 KB safety limit")
-
-        sig_header = request.headers.get("x-twilio-signature", "")
-        params = dict(parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True))
-
-        # Strict fail-closed verification across canonical public/forwarded URLs
-        verified = any(
-            verify_twilio_signature(
-                auth_token=runtime.twilio_auth_token,
-                url=candidate_url,
-                params=params,
-                provided_signature=sig_header,
-            )
-            for candidate_url in _candidate_webhook_urls(request, runtime.public_base_url)
-        )
-        if not verified:
-            raise HTTPException(status_code=403, detail="Invalid or missing X-Twilio-Signature")
+        params = await _verify_twilio_webhook_request(request)
 
         base_url = _resolve_public_base_url(request, runtime.public_base_url)
-        ws_url = _http_to_ws_url(base_url, "/ws/twilio")
+        ws_url = _signed_twilio_ws_url(base_url)
         custom_params: dict[str, str] = {"merchant_name": "Harbor Bean Coffee Roasters"}
         if params.get("From"):
             custom_params["caller_phone"] = params["From"]
@@ -965,6 +1014,7 @@ def create_app(
     async def api_simulator_turn(req: SimulatorTurnRequest) -> dict[str, Any]:
         if req.action == "reset":
             runtime.sessions.pop(req.call_sid, None)
+            runtime.session_last_seen.pop(req.call_sid, None)
             await runtime.hub.publish("session_reset", {"call_sid": req.call_sid})
             return {
                 "ok": True,
@@ -1109,6 +1159,11 @@ def create_app(
 
     @app.websocket("/ws/twilio")
     async def twilio_conversation_relay_ws(websocket: WebSocket) -> None:
+        if runtime.twilio_auth_token.strip():
+            wst = websocket.query_params.get("wst", "")
+            if not verify_ws_relay_token(runtime.twilio_auth_token, wst):
+                await websocket.close(code=1008)
+                return
         await websocket.accept()
         session: ConversationRelaySession | None = None
         active_prompt_task: asyncio.Task[None] | None = None

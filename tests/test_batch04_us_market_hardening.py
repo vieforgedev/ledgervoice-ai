@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 
 from product.core.call_session import CallLedgerStore
 from product.core.models import VoiceLedgerEntry, VoiceLineItem
+from product.core.twilio_security import compute_twilio_signature
 from product.core.us_audit_rules import (
     USContext,
     audit_voice_entry,
@@ -288,14 +289,18 @@ def test_m16_m20_m22_m24_midcall_fix_voice_query_debounce_repeat_and_errors(tmp_
 
 
 def test_m12_m13_m14_server_csv_export_credit_memo_and_fallback_endpoint(tmp_path: Path) -> None:
+    tok = "test-twilio-fallback-secret"
+    pub = "https://example.onrender.com"
     app = create_app(
         db_path=tmp_path / "srv_b04.db",
-        env_override={"LLM_PROVIDER": "deterministic"},
+        env_override={"LLM_PROVIDER": "deterministic", "TWILIO_AUTH_TOKEN": tok, "PUBLIC_BASE_URL": pub},
         seed_demo=True,
     )
     with TestClient(app) as client:
-        # M22: Fallback TwiML endpoint
-        fb = client.post("/twiml/fallback")
+        # M22: Fallback TwiML endpoint (fail-closed unsigned -> 403; signed -> 200)
+        assert client.post("/twiml/fallback").status_code == 403
+        fb_sig = compute_twilio_signature(tok, f"{pub}/twiml/fallback", {})
+        fb = client.post("/twiml/fallback", headers={"X-Twilio-Signature": fb_sig})
         assert fb.status_code == 200
         assert "<Say" in fb.text
 

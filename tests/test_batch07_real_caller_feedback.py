@@ -10,11 +10,20 @@ Locks all 4 real-human telephony fixes surfaced from a 223-second live U.S. test
 from __future__ import annotations
 
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from product.core.call_session import CallLedgerStore
+from product.core.twilio_security import (
+    compute_twilio_signature,
+    sign_ws_relay_token,
+    verify_ws_relay_token,
+)
 from product.core.us_market_utils import is_1099_nec_exempt_retail_vendor
 from product.voice.relay_protocol import ConversationRelaySession
 from product.voice.server import create_app
@@ -140,3 +149,91 @@ def test_natural_batch_readback_and_big_box_retail_1099_exemption(tmp_path: Path
         assert "home depot" not in vendors_1099
         hd_row = next(e for e in ov["entries"] if "home depot" in e["normalized_merchant"])
         assert hd_row["irs_1099_eligible"] is False
+
+
+def test_twiml_fallback_enforces_fail_closed_signature_and_64kb_cap(tmp_path: Path) -> None:
+    tok = "wave4-secret-token"
+    pub = "https://example.onrender.com"
+    app = create_app(
+        db_path=tmp_path / "w4_fb.db",
+        env_override={"LLM_PROVIDER": "deterministic", "TWILIO_AUTH_TOKEN": tok, "PUBLIC_BASE_URL": pub},
+        seed_demo=False,
+    )
+    with TestClient(app) as client:
+        # 1. Missing or invalid signature -> 403
+        assert client.post("/twiml/fallback").status_code == 403
+        assert client.post("/twiml/fallback", headers={"X-Twilio-Signature": "forged=="}).status_code == 403
+
+        # 2. Oversized body (> 64 KB) -> 413
+        oversized = b"x=" + b"A" * 70_000
+        assert client.post("/twiml/fallback", content=oversized).status_code == 413
+
+        # 3. Valid signature -> 200
+        sig = compute_twilio_signature(tok, f"{pub}/twiml/fallback", {"CallStatus": "failed"})
+        ok = client.post(
+            "/twiml/fallback",
+            data={"CallStatus": "failed"},
+            headers={"X-Twilio-Signature": sig},
+        )
+        assert ok.status_code == 200
+        assert "<Say" in ok.text
+
+
+def test_ws_twilio_enforces_short_lived_hmac_token_when_auth_configured(tmp_path: Path) -> None:
+    tok = "wave4-ws-hmac-secret"
+    pub = "https://example.onrender.com"
+    # Direct unit checks on token expiry and tampering
+    valid_t = sign_ws_relay_token(tok, ttl_s=60, now=1_000)
+    assert verify_ws_relay_token(tok, valid_t, now=1_030) is True
+    assert verify_ws_relay_token(tok, valid_t, now=1_061) is False
+    assert verify_ws_relay_token(tok, "bad-token", now=1_030) is False
+    assert verify_ws_relay_token("", valid_t, now=1_030) is False
+
+    app = create_app(
+        db_path=tmp_path / "w4_ws.db",
+        env_override={"LLM_PROVIDER": "deterministic", "TWILIO_AUTH_TOKEN": tok, "PUBLIC_BASE_URL": pub},
+        seed_demo=False,
+    )
+    with TestClient(app) as client:
+        # 1. Unsigned or tampered /ws/twilio connection MUST be rejected
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws/twilio"):
+            pass
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect("/ws/twilio?wst=9999999999.00000000000000000000000000000000"),
+        ):
+            pass
+
+        # 2. Signed /twiml embeds valid ?wst=... into <ConversationRelay url="..."> which connects cleanly
+        params = {"CallSid": "CA_W4_LIVE", "From": "+14155550177"}
+        sig = compute_twilio_signature(tok, f"{pub}/twiml", params)
+        tw_resp = client.post("/twiml", data=params, headers={"X-Twilio-Signature": sig})
+        assert tw_resp.status_code == 200
+        root = ET.fromstring(tw_resp.text)  # noqa: S314
+        relay = root.find("./Connect/ConversationRelay")
+        assert relay is not None
+        ws_url = relay.attrib["url"]
+        wst = parse_qs(urlsplit(ws_url).query).get("wst", [""])[0]
+        assert wst and verify_ws_relay_token(tok, wst) is True
+
+        with client.websocket_connect(f"/ws/twilio?wst={wst}") as ws:
+            ws.send_json({"type": "setup", "callSid": "CA_W4_LIVE", "from": "+14155550177"})
+            ws.send_json({"type": "prompt", "voicePrompt": "Paid Mike Plumbing 200 dollars", "last": True})
+            frames = _drain_text_turn(ws)
+            spoken = "".join(str(f.get("token", "")) for f in frames if f.get("type") == "text")
+            assert "Mike Plumbing" in spoken
+
+
+def test_runtime_sessions_enforces_max_sessions_lru_memory_cap(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=tmp_path / "w4_cap.db",
+        env_override={"LLM_PROVIDER": "deterministic", "LEDGERVOICE_MAX_SESSIONS": "4"},
+        seed_demo=False,
+    )
+    rt = app.state.runtime
+    for i in range(10):
+        rt.get_or_create_session(f"CA_FLOOD_{i:03d}")
+    assert len(rt.sessions) <= 4
+    assert "CA_FLOOD_009" in rt.sessions
+    assert "CA_FLOOD_000" not in rt.sessions
+

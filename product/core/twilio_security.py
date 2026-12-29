@@ -10,9 +10,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import time
 from collections.abc import Mapping
 
 MAX_WEBHOOK_BODY_BYTES = 65_536
+DEFAULT_WS_TOKEN_TTL_S = 900
 
 
 def compute_twilio_signature(
@@ -68,3 +70,50 @@ def validate_webhook_payload_size(
     if max_bytes <= 0:
         return False
     return len(body_bytes) <= max_bytes
+
+
+def sign_ws_relay_token(
+    auth_token: str,
+    *,
+    ttl_s: int = DEFAULT_WS_TOKEN_TTL_S,
+    now: int | None = None,
+) -> str:
+    """Generate a short-lived HMAC-SHA256 token to authenticate /ws/twilio handshakes."""
+    if not isinstance(auth_token, str) or not auth_token.strip():
+        raise ValueError("auth_token must be non-empty")
+    if ttl_s <= 0:
+        raise ValueError("ttl_s must be positive")
+    now_ts = int(time.time()) if now is None else int(now)
+    exp = now_ts + int(ttl_s)
+    sig = hmac.new(
+        auth_token.strip().encode(),
+        f"ws-twilio:{exp}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return f"{exp}.{sig}"
+
+
+def verify_ws_relay_token(
+    auth_token: str,
+    token: str,
+    *,
+    now: int | None = None,
+) -> bool:
+    """Verify a short-lived /ws/twilio HMAC-SHA256 handshake token in constant time (fail-closed)."""
+    if not isinstance(auth_token, str) or not auth_token.strip():
+        return False
+    if not isinstance(token, str) or "." not in token:
+        return False
+    exp_str, provided_sig = token.strip().split(".", 1)
+    if not exp_str.isdigit() or len(provided_sig) != 32:
+        return False
+    exp = int(exp_str)
+    now_ts = int(time.time()) if now is None else int(now)
+    if exp < now_ts:
+        return False
+    expected_sig = hmac.new(
+        auth_token.strip().encode(),
+        f"ws-twilio:{exp}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return hmac.compare_digest(expected_sig, provided_sig)

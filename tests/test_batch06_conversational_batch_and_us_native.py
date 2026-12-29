@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 
 from product.core.call_session import CallLedgerStore
 from product.core.models import VoiceLedgerEntry, VoiceLineItem
+from product.core.twilio_security import compute_twilio_signature
 from product.core.us_audit_rules import (
     USContext,
     audit_voice_entry,
@@ -248,21 +249,30 @@ def test_twilio_production_flags_fallback_retry_and_web_batch_w9_endpoints(tmp_p
     assert relay.attrib["welcomeGreetingInterruptible"] == "any"
     assert "4 for Spanish" in relay.attrib["welcomeGreeting"]
 
+    tok = "b06-twilio-secret-token"
+    pub = "https://example.onrender.com"
     app = create_app(
         db_path=tmp_path / "b06_srv.db",
-        env_override={"LLM_PROVIDER": "deterministic", "PUBLIC_BASE_URL": "https://example.onrender.com"},
+        env_override={"LLM_PROVIDER": "deterministic", "PUBLIC_BASE_URL": pub, "TWILIO_AUTH_TOKEN": tok},
         seed_demo=True,
     )
     with TestClient(app) as client:
         # Provider failover on /twiml/fallback?stage=retry -> secondary ConversationRelay (Google STT / Amazon Polly)
-        fb_retry = client.post("/twiml/fallback", params={"stage": "retry"})
+        retry_sig = compute_twilio_signature(tok, f"{pub}/twiml/fallback?stage=retry", {})
+        fb_retry = client.post(
+            "/twiml/fallback",
+            params={"stage": "retry"},
+            headers={"X-Twilio-Signature": retry_sig},
+        )
         assert fb_retry.status_code == 200
         assert "<ConversationRelay" in fb_retry.text
         assert 'transcriptionProvider="google"' in fb_retry.text
         assert 'ttsProvider="amazon"' in fb_retry.text
+        assert "?wst=" in fb_retry.text
 
         # Terminal /twiml/fallback -> clean <Say>
-        fb_term = client.post("/twiml/fallback")
+        term_sig = compute_twilio_signature(tok, f"{pub}/twiml/fallback", {})
+        fb_term = client.post("/twiml/fallback", headers={"X-Twilio-Signature": term_sig})
         assert fb_term.status_code == 200
         assert "<Say" in fb_term.text
 
@@ -315,35 +325,46 @@ def test_live_call_hardening_nova3_general_echo_filter_and_clean_goodbye_hangup(
     assert langs["es-US"]["speechModel"] == "nova-3-general"
     assert langs["vi-VN"]["speechModel"] == "nova-3-general"
 
+    tok = "live-harden-twilio-secret"
+    pub = "https://example.onrender.com"
     app = create_app(
         db_path=tmp_path / "live_harden.db",
-        env_override={"LLM_PROVIDER": "deterministic", "PUBLIC_BASE_URL": "https://example.onrender.com"},
+        env_override={"LLM_PROVIDER": "deterministic", "PUBLIC_BASE_URL": pub, "TWILIO_AUTH_TOKEN": tok},
         seed_demo=True,
     )
     with TestClient(app) as client:
         # 2. Clean goodbye or normal hangup on /twiml/fallback?stage=retry MUST return <Hangup/> (never reconnect!)
+        bye_data = {"SessionStatus": "ended", "HandoffData": "goodbye:locked=2"}
+        bye_sig = compute_twilio_signature(tok, f"{pub}/twiml/fallback?stage=retry", bye_data)
         clean_bye = client.post(
             "/twiml/fallback",
             params={"stage": "retry"},
-            data={"SessionStatus": "ended", "HandoffData": "goodbye:locked=2"},
+            data=bye_data,
+            headers={"X-Twilio-Signature": bye_sig},
         )
         assert clean_bye.status_code == 200
         assert "<Hangup" in clean_bye.text
         assert "<ConversationRelay" not in clean_bye.text
 
+        comp_data = {"SessionStatus": "completed", "CallStatus": "completed"}
+        comp_sig = compute_twilio_signature(tok, f"{pub}/twiml/fallback?stage=retry", comp_data)
         clean_completed = client.post(
             "/twiml/fallback",
             params={"stage": "retry"},
-            data={"SessionStatus": "completed", "CallStatus": "completed"},
+            data=comp_data,
+            headers={"X-Twilio-Signature": comp_sig},
         )
         assert clean_completed.status_code == 200
         assert "<Hangup" in clean_completed.text
 
         # 3. Real Twilio provider error (ErrorCode=64101) DOES fail over to backup Google STT + Amazon Polly with echo filter
+        err_data = {"SessionStatus": "failed", "ErrorCode": "64101"}
+        err_sig = compute_twilio_signature(tok, f"{pub}/twiml/fallback?stage=retry", err_data)
         err_failover = client.post(
             "/twiml/fallback",
             params={"stage": "retry"},
-            data={"SessionStatus": "failed", "ErrorCode": "64101"},
+            data=err_data,
+            headers={"X-Twilio-Signature": err_sig},
         )
         assert err_failover.status_code == 200
         assert "<ConversationRelay" in err_failover.text

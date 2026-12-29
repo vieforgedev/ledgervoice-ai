@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 
 from product.core.call_session import CallLedgerStore
 from product.core.models import MAX_MINOR_AMOUNT, VoiceLedgerEntry, VoiceLineItem
-from product.core.twilio_security import compute_twilio_signature
+from product.core.twilio_security import compute_twilio_signature, sign_ws_relay_token
 from product.core.us_audit_rules import (
     IRS_TAXABLE_INCOME_REMINDER,
     USContext,
@@ -398,7 +398,7 @@ def test_server_health_and_twiml_fail_closed_signature(tmp_path: Path) -> None:
         assert ok.status_code == 200
         assert "application/xml" in ok.headers["content-type"]
         xml = ok.text
-        assert 'url="wss://ledgervoice-ai.onrender.com/ws/twilio"' in xml
+        assert 'url="wss://ledgervoice-ai.onrender.com/ws/twilio?wst=' in xml
         assert 'interruptSensitivity="low"' in xml
         assert 'ignoreBackchannel="true"' in xml
         assert '<Language code="en-US"' in xml
@@ -429,7 +429,8 @@ def test_server_live_twilio_websocket_1099_dtmf_vi_switch_and_sms(tmp_path: Path
         seed_demo=True,
     )
 
-    with TestClient(app) as client, client.websocket_connect("/ws/twilio") as ws:
+    ws_tok = sign_ws_relay_token(TEST_TWILIO_SECRET)
+    with TestClient(app) as client, client.websocket_connect(f"/ws/twilio?wst={ws_tok}") as ws:
         ws.send_json({"type": "setup", "callSid": "CA_WS_REAL_01", "sessionId": "VX_01", "from": "+14155550199"})
 
         # Turn 1: Trigger 2026 OBBBA $2,000 1099-NEC alert on Mike Plumbing ($1,750 + $450 = $2,200)
@@ -753,12 +754,12 @@ def test_mutation_boundary_guards_for_llm_and_sms() -> None:
 
 
 # ---------------------------------------------------------------------------
-# F015 — UP_123 Hardening: Gemini->Groq Failover, 4 CR Locks & OBBBA 2026/2027
+# F015 — Hardening: Gemini->Groq Failover, 4 CR Locks & OBBBA 2026/2027
 # ---------------------------------------------------------------------------
 
 
-def test_up123_gemini_primary_thinking_budget_and_groq_failover() -> None:
-    # Auto priority selects Gemini 2.5 Flash (thinking_budget=0) with Groq failover when both keys exist
+def test_gemini_primary_thinking_budget_and_groq_failover() -> None:
+    # Auto priority selects Gemini 3.1 Flash Lite (thinking_budget=0) with Groq failover when both keys exist
     cfg = LLMConfig.from_env(
         {
             "LLM_PROVIDER": "auto",
@@ -866,7 +867,7 @@ def test_up123_gemini_primary_thinking_budget_and_groq_failover() -> None:
     assert _should_failover(ValueError("bad")) == (False, "ValueError")
 
 
-def test_up123_conversation_relay_locks_interrupt_trim_and_reconnect(tmp_path: Path) -> None:
+def test_conversation_relay_locks_interrupt_trim_and_reconnect(tmp_path: Path) -> None:
     xml = build_conversation_relay_twiml("wss://example.onrender.com/ws/twilio")
     assert 'applicationReconnect="true"' in xml
     assert 'voice="vi-VN-Wavenet-A"' in xml
@@ -911,7 +912,7 @@ def test_up123_conversation_relay_locks_interrupt_trim_and_reconnect(tmp_path: P
     assert out_recon == [{"type": "language", "ttsLanguage": "vi-VN", "transcriptionLanguage": "vi-VN"}]
 
 
-def test_up123_obbba_multiyear_thresholds_json_tts_and_render_free(tmp_path: Path) -> None:
+def test_obbba_multiyear_thresholds_json_tts_and_render_free(tmp_path: Path) -> None:
     assert threshold_by_tax_year == {2026: 200_000, 2027: 210_000}
     assert get_1099_nec_threshold_minor(2025) == 200_000
     assert get_1099_nec_threshold_minor(2026) == 200_000
@@ -1050,6 +1051,7 @@ def test_bec_hold_sha256_vi_injection_and_ws_streaming_ack(tmp_path: Path) -> No
     )
     app_ws = create_app(
         db_path=tmp_path / "ws_ack.db",
+        env_override={"TWILIO_AUTH_TOKEN": ""},
         extractor=LowLatencyVoiceExtractor(remote_cfg, transport=transport),
         seed_demo=False,
     )

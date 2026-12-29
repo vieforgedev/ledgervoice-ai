@@ -1,10 +1,10 @@
-# SỔ NỢ HỢP ĐỒNG & KỸ THUẬT (`DEBT_ROADMAP.md`) — ledgervoice-ai
+# Contract & Technical Debt Roadmap (`DEBT_ROADMAP.md`) — ledgervoice-ai
 
-- **Cập nhật lúc:** `2026-12-28 11:44 UTC`
-- **Nợ đang mở:** `0` khoản | **Đã trả xong:** `0` khoản
+- **Updated:** `2026-12-29 08:20 UTC`
+- **Open Debts:** `0` | **Resolved:** `0`
 
-## 1. Danh sách nợ đang mở (Ưu tiên trả trong Nhịp Dọn Vườn 20%)
-- *(Trống — 0 khoản nợ mở, dây chuyền sạch!)*
+## 1. Open Debts (Prioritized for 20% Maintenance Cadence)
+- *(Empty — 0 open debts, pipeline clean!)*
 
-## 2. Khoản nợ đã trả gần đây (Có bằng chứng kiểm thử)
-- *(Chưa có khoản nợ nào đóng)*
+## 2. Recently Resolved Debts (Test-Verified)
+- *(No resolved debts recorded yet)*

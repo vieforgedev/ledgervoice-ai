@@ -1,16 +1,16 @@
-"""Zero-Trust Low-Latency LLM Extraction Adapter (Gemini 2.5 Flash -> Groq Failover).
+"""Zero-Trust Low-Latency LLM Extraction Adapter (Gemini 3.1 Flash Lite -> Groq Failover).
 
 Design invariants:
-  - Primary: Gemini 2.5 Flash with thinking_budget=0 for sub-250ms TTFT, strong
-    Vietnamese/Spanish diacritic accuracy, and strict JSON extraction.
-  - Failover: Automatic switch to Groq Llama 3.3 70B when primary times out
-    (> 1.5s default) or returns HTTP 429 / 5xx / transport failure.
+  - Primary: Gemini 3.1 Flash Lite (`gemini-3.1-flash-lite`) with `thinking_budget=0`
+    and 1,024-token multi-item JSON budget for sub-second TTFT and strong EN/ES/VI accuracy.
+  - Failover: Automatic switch to Groq Qwen3.8 27B (`qwen/qwen3.8-27b`) when primary
+    times out (> 1.5s default) or returns HTTP 429 / 5xx / transport failure.
   - LLM is strictly restricted to natural-language extraction into JSON fields.
     Arithmetic verification, IRS OBBBA 1099-NEC tracking, BEC detection, DTMF 1
     confirmation, and prompt-injection blocking ALWAYS stay inside pure-stdlib
     deterministic rules.
   - Missing API keys, upstream failures, or malformed outputs degrade gracefully
-    in < 3ms to parse_spoken_entry_deterministic().
+    in < 3ms to parse_spoken_entries_deterministic().
 """
 
 from __future__ import annotations
@@ -119,8 +119,8 @@ class LLMConfig:
     def from_env(cls, env: Mapping[str, str] | None = None) -> LLMConfig:
         """Resolve primary + failover LLM chain from environment variables.
 
-        Auto priority (UP_123): Gemini 2.5 Flash (thinking_budget=0) primary,
-        with Groq Llama 3.3 70B automatic failover on timeout > 1.5s or 429/5xx.
+        Auto priority: Gemini 3.1 Flash Lite (`thinking_budget=0`) primary,
+        with Groq Qwen3.8 27B automatic failover on timeout > 1.5s or 429/5xx.
         """
         src = env if env is not None else os.environ
         raw_provider = str(src.get("LLM_PROVIDER", "auto")).strip().lower() or "auto"
@@ -413,7 +413,7 @@ def _build_entries_from_llm_json(
 
 
 class LowLatencyVoiceExtractor:
-    """Async voice-turn extractor: Gemini 2.5 Flash (thinking_budget=0) -> Groq -> deterministic."""
+    """Async voice-turn extractor: Gemini 3.1 Flash Lite (thinking_budget=0) -> Groq Qwen3.8 27B -> deterministic."""
 
     def __init__(
         self,
