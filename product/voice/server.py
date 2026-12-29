@@ -48,6 +48,8 @@ from product.core.voice_policy import (
     DEFAULT_MAX_TTS_CHARS,
     DEFAULT_VOICE_TIMEOUT_S,
     detect_voice_prompt_injection,
+    is_ambient_noise_prompt,
+    is_short_noise_interrupt,
 )
 from product.voice.llm_adapter import LLMConfig, LowLatencyVoiceExtractor
 from product.voice.relay_protocol import (
@@ -442,6 +444,14 @@ async def _process_prompt_async(
 
     if not transcript:
         return [], {"source": "empty", "latency_ms": 0.0}
+
+    if is_ambient_noise_prompt(transcript):
+        session.record_ignored_noise_prompt(transcript)
+        return [], {
+            "source": "ignored_ambient_noise",
+            "latency_ms": round((time.monotonic() - started) * 1000.0, 2),
+            "active_lang": session.active_lang,
+        }
 
     low = transcript.lower().strip(" .!?")
 
@@ -1268,6 +1278,18 @@ def create_app(
                     runtime.live_sockets[session.call_sid] = websocket
 
                 if msg_type == "interrupt":
+                    if is_short_noise_interrupt(message):
+                        session.handle_message(message)
+                        await runtime.hub.publish(
+                            "barge_in_noise_ignored",
+                            {
+                                "call_sid": session.call_sid,
+                                "utterance_until_interrupt": str(message.get("utteranceUntilInterrupt", "")),
+                                "duration_ms": message.get("durationUntilInterruptMs"),
+                                "snapshot": _public_snapshot(session),
+                            },
+                        )
+                        continue
                     await _cancel_inflight()
                     partial_prompt_chunks.clear()
                     coalesce_turn_chunks.clear()
@@ -1335,6 +1357,17 @@ def create_app(
                     partial_prompt_chunks.clear()
                     full_chunk = " ".join(p for p in combined_parts if p).strip()
                     if not full_chunk:
+                        continue
+                    if is_ambient_noise_prompt(full_chunk) and not coalesce_turn_chunks:
+                        session.record_ignored_noise_prompt(full_chunk)
+                        await runtime.hub.publish(
+                            "ambient_noise_ignored",
+                            {
+                                "call_sid": session.call_sid,
+                                "transcript": full_chunk[:60],
+                                "snapshot": _public_snapshot(session),
+                            },
+                        )
                         continue
                     coalesce_turn_chunks.append(full_chunk)
                     await _cancel_inflight()

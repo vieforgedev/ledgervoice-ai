@@ -11,13 +11,50 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 DEFAULT_VOICE_TIMEOUT_S = 4.5
 MIN_VOICE_TIMEOUT_S = 0.5
 MAX_VOICE_TIMEOUT_S = 15.0
 DEFAULT_MAX_TTS_CHARS = 240
+DEFAULT_NOISE_INTERRUPT_MIN_MS = 250
+
+_STT_NOISE_TAG_RE = re.compile(
+    r"[\[\(]\s*(?:noise|static|inaudible|unintelligible|cough|music|crosstalk|silence|background\s+noise|wind|traffic|horn|beep)\s*[\]\)]",
+    re.IGNORECASE,
+)
+_AMBIENT_FILLER_TOKENS = frozenset(
+    {
+        "uh",
+        "um",
+        "umm",
+        "uhm",
+        "uhh",
+        "er",
+        "erm",
+        "eh",
+        "ah",
+        "ahh",
+        "oh",
+        "ohh",
+        "hm",
+        "hmm",
+        "hmmm",
+        "mm",
+        "mmm",
+        "mhm",
+        "mmhmm",
+        "huh",
+        "ugh",
+        "shh",
+        "tsk",
+        "uh-huh",
+        "mm-hmm",
+    }
+)
+_NOISE_WORD_RE = re.compile(r"[a-z]+(?:-[a-z]+)?")
 
 _CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`([^`]*)`")
@@ -179,3 +216,51 @@ def detect_voice_prompt_injection(transcript: str) -> str | None:
         if pattern.search(normalized) or pattern.search(folded):
             return label
     return None
+
+
+def is_ambient_noise_prompt(transcript: str) -> bool:
+    """Return True when an STT prompt is purely road noise, mic static, or a stray non-lexical filler.
+
+    Never filters transcripts containing digits/currency symbols or actionable commands (yes/no/hi/ok/save).
+    """
+    if not transcript or not transcript.strip():
+        return True
+    if any(ch.isdigit() or ch in "$€₫" for ch in transcript):
+        return False
+
+    stripped = _STT_NOISE_TAG_RE.sub(" ", transcript)
+    folded = fold_vietnamese_ascii(stripped).strip(" .!?,;:-–—…\"'()[]")
+    if not folded:
+        return True
+
+    words = _NOISE_WORD_RE.findall(folded)
+    if not words:
+        return True
+    if len(words) == 1 and len(words[0]) == 1:
+        return True
+    return len(words) <= 2 and all(w in _AMBIENT_FILLER_TOKENS for w in words)
+
+
+def is_short_noise_interrupt(
+    message: Mapping[str, Any],
+    *,
+    min_duration_ms: int = DEFAULT_NOISE_INTERRUPT_MIN_MS,
+) -> bool:
+    """Return True when a ConversationRelay interrupt looks like a sub-250ms cab-echo or road spike.
+
+    Requires an explicit numeric durationUntilInterruptMs below min_duration_ms paired with an empty
+    or single-word utteranceUntilInterrupt so genuine human barge-in always cancels immediately.
+    """
+    if "durationUntilInterruptMs" not in message:
+        return False
+    raw_dur = message.get("durationUntilInterruptMs")
+    if isinstance(raw_dur, bool):
+        return False
+    try:
+        dur_ms = int(raw_dur)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    if dur_ms < 0 or dur_ms >= max(1, int(min_duration_ms)):
+        return False
+    partial = str(message.get("utteranceUntilInterrupt", "")).strip()
+    return len(partial.split()) <= 1

@@ -8,8 +8,8 @@ Locks all fixes from the 7-round saturated U.S. market audit & live call UX diag
   - Per-vendor Form W-9 SQLite persistence (voice set/query + REST toggle)
   - U.S. native "four fifty" disambiguation ($4.50 coffee vs $450 contractor vs 4:50 PM time)
   - Personal commingling Schedule C audit flag, Quarterly 25% tax reserve query, Trade materials & Job Costing
-  - Twilio ConversationRelay production locks: welcomeGreetingInterruptible="dtmf",
-    preemptible streaming ack, non-interruptible BEC fraud warning, and /twiml/fallback?stage=retry failover
+  - Twilio ConversationRelay production locks: welcomeGreetingInterruptible="any",
+    preemptible streaming ack, non-interruptible BEC & commit frames, and /twiml/fallback?stage=retry failover
 """
 
 from __future__ import annotations
@@ -241,7 +241,7 @@ def test_natural_conversation_help_multiturn_slot_payment_fix_w9_undo_tax_and_go
 
 
 def test_twilio_production_flags_fallback_retry_and_web_batch_w9_endpoints(tmp_path: Path) -> None:
-    # TwiML includes welcomeGreetingInterruptible="dtmf" and Spanish hint (U05/U13)
+    # TwiML includes welcomeGreetingInterruptible="any" (fast barge-in) and Spanish hint (U05/U13)
     twiml = build_conversation_relay_twiml("wss://example.onrender.com/ws/twilio")
     root = ET.fromstring(twiml)  # noqa: S314
     relay = root.find("./Connect/ConversationRelay")

@@ -25,6 +25,7 @@ from product.core.twilio_security import (
     verify_ws_relay_token,
 )
 from product.core.us_market_utils import is_1099_nec_exempt_retail_vendor
+from product.core.voice_policy import is_ambient_noise_prompt, is_short_noise_interrupt
 from product.voice.relay_protocol import ConversationRelaySession
 from product.voice.server import create_app
 
@@ -236,4 +237,118 @@ def test_runtime_sessions_enforces_max_sessions_lru_memory_cap(tmp_path: Path) -
     assert len(rt.sessions) <= 4
     assert "CA_FLOOD_009" in rt.sessions
     assert "CA_FLOOD_000" not in rt.sessions
+
+
+def test_road_noise_and_short_interrupt_policy_boundaries() -> None:
+    # Pure ambient noise, STT noise tags, stray single letters, and hesitations are filtered silently
+    for noisy in ("", "   ", "...", "[noise]", "(background noise)", "[inaudible]", "uh", "um", "hmm", "uh-huh", "mm hmm", "a", "ờ"):
+        assert is_ambient_noise_prompt(noisy) is True, f"expected noise for {noisy!r}"
+
+    # Actionable words, numbers, greetings, and real expenses MUST NEVER be filtered
+    for real in ("yes", "no", "hi", "ok", "confirm", "cancel", "50", "$200", "Paid Mike 400 dollars", "xác nhận", "sí"):
+        assert is_ambient_noise_prompt(real) is False, f"unexpected noise filter on {real!r}"
+
+    # Sub-250ms micro-spike with 0-1 word spoken -> ignored as cab-echo/road spike
+    assert is_short_noise_interrupt({"type": "interrupt", "utteranceUntilInterrupt": "", "durationUntilInterruptMs": 90}) is True
+    assert is_short_noise_interrupt({"type": "interrupt", "utteranceUntilInterrupt": "Got", "durationUntilInterruptMs": 180}) is True
+    # Genuine human barge-in (>=250ms, multi-word, missing duration, or malformed) -> NEVER ignored
+    assert is_short_noise_interrupt({"type": "interrupt", "utteranceUntilInterrupt": "Got", "durationUntilInterruptMs": 250}) is False
+    assert is_short_noise_interrupt({"type": "interrupt", "utteranceUntilInterrupt": "Let me see", "durationUntilInterruptMs": 120}) is False
+    assert is_short_noise_interrupt({"type": "interrupt", "utteranceUntilInterrupt": ""}) is False
+    assert is_short_noise_interrupt({"type": "interrupt", "utteranceUntilInterrupt": "", "durationUntilInterruptMs": "bad"}) is False
+    assert is_short_noise_interrupt({"type": "interrupt", "utteranceUntilInterrupt": "", "durationUntilInterruptMs": True}) is False
+
+
+def test_ws_road_noise_and_cab_echo_resilience_preserves_buffered_turn(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=tmp_path / "b07_noise_ws.db",
+        env_override={
+            "LLM_PROVIDER": "deterministic",
+            "LEDGERVOICE_PROMPT_COALESCE_MS": "140",
+            "PUBLIC_BASE_URL": "https://example.onrender.com",
+        },
+        seed_demo=False,
+    )
+    with TestClient(app) as client, client.websocket_connect("/ws/twilio") as ws:
+        ws.send_json({"type": "setup", "callSid": "CA_B07_CAB_NOISE", "from": "+14155550166"})
+
+        # 1. Stray road-noise prompts emit zero TTS nag frames and never pollute pending state
+        ws.send_json({"type": "prompt", "voicePrompt": "uh", "last": True})
+        ws.send_json({"type": "prompt", "voicePrompt": "[background noise]", "last": True})
+
+        # 2. Caller speaks part 1, a 90ms cab-echo interrupt fires mid-coalesce, then part 2 arrives
+        ws.send_json({"type": "prompt", "voicePrompt": "Paid Apex Drywall", "last": True})
+        time.sleep(0.02)
+        ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": "", "durationUntilInterruptMs": 90})
+        time.sleep(0.02)
+        ws.send_json({"type": "prompt", "voicePrompt": "400 dollars by Zelle", "last": True})
+
+        frames = _drain_text_turn(ws)
+        spoken = "".join(str(f.get("token", "")) for f in frames if f.get("type") == "text")
+        assert "Apex Drywall" in spoken
+        assert "400 dollars" in spoken
+        # Draft read-back remains interruptible so callers can barge in to correct mistakes
+        assert all(f.get("interruptible") is not False for f in frames if f.get("type") == "text")
+
+        # 3. DTMF 1 commit confirmation emits non-interruptible frames (protected from road-noise cutoff)
+        ws.send_json({"type": "dtmf", "digit": "1"})
+        commit_frames = _drain_text_turn(ws)
+        commit_text = "".join(str(f.get("token", "")) for f in commit_frames if f.get("type") == "text")
+        assert "Confirmed and locked" in commit_text
+        assert all(f.get("interruptible") is False for f in commit_frames if f.get("type") == "text")
+
+        sess = app.state.runtime.sessions["CA_B07_CAB_NOISE"]
+        snap = sess.snapshot()
+        assert snap["ignored_noise_prompts"] == 2
+        assert snap["ignored_noise_interrupts"] == 1
+
+
+def test_critical_write_confirmations_and_credit_memo_are_non_interruptible(tmp_path: Path) -> None:
+    store = CallLedgerStore(tmp_path / "b07_write_lock.db")
+    sess = ConversationRelaySession(store=store)
+    sess.handle_message({"type": "setup", "callSid": "CA_B07_LOCK"})
+
+    # 1. Stage normal draft -> interruptible (not False)
+    draft_frames = sess.handle_message({"type": "prompt", "voicePrompt": "Paid Mike Plumbing 450 dollars by Zelle"})
+    assert draft_frames
+    assert all(f.get("interruptible") is not False for f in draft_frames if f.get("type") == "text")
+
+    # 2. Short ambient noise prompt via direct session returns silent [] without nagging
+    assert sess.handle_message({"type": "prompt", "voicePrompt": "hmm"}) == []
+    assert sess.ignored_noise_prompts == 1
+
+    # 3. Sub-250ms echo interrupt preserves conversation history intact
+    hist_before = list(sess.conversation_history)
+    assert (
+        sess.handle_message({"type": "interrupt", "utteranceUntilInterrupt": "", "durationUntilInterruptMs": 110})
+        == []
+    )
+    assert sess.conversation_history == hist_before
+    assert sess.ignored_noise_interrupts == 1
+
+    # 4. Confirmed write receipt (DTMF 1) -> interruptible=False on every text frame
+    confirm_frames = sess.handle_message({"type": "dtmf", "digit": "1"})
+    assert confirm_frames
+    assert all(f.get("interruptible") is False for f in confirm_frames if f.get("type") == "text")
+
+    # 5. Voice Undo Credit Memo write -> interruptible=False on every text frame
+    undo_frames = sess.handle_message({"type": "prompt", "voicePrompt": "Undo my last entry"})
+    assert undo_frames
+    assert "Credit Memo" in "".join(str(f.get("token", "")) for f in undo_frames if f.get("type") == "text")
+    assert all(f.get("interruptible") is False for f in undo_frames if f.get("type") == "text")
+
+    # 6. Simulator endpoint silently ignores ambient noise without calling extractor
+    app = create_app(
+        db_path=tmp_path / "b07_sim_noise.db",
+        env_override={"LLM_PROVIDER": "deterministic"},
+        seed_demo=False,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/simulator/turn",
+            json={"call_sid": "CA_B07_SIM_NOISE", "action": "prompt", "text": "uh..."},
+        ).json()
+        assert resp["reply"] == ""
+        assert resp["meta"]["source"] == "ignored_ambient_noise"
+        assert resp["session"]["ignored_noise_prompts"] == 1
 

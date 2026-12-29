@@ -1,11 +1,12 @@
 """Twilio ConversationRelay Protocol State Machine & Hardened TwiML Builder.
 
 Pure Python stdlib (zero external dependencies) implementing:
-  - Noise-hardened TwiML (<ConversationRelay> with welcomeGreetingInterruptible="dtmf",
-    interruptSensitivity="low", ignoreBackchannel="true", dtmfDetection="true",
-    non-PCI domain hints, and pre-declared <Language> blocks for en-US, es-US, vi-VN).
-  - Full WebSocket JSON event lifecycle: setup, prompt, text streaming tokens
-    (with interruptible/preemptible flags), interrupt (barge-in cancellation),
+  - Noise-hardened TwiML (<ConversationRelay> with welcomeGreetingInterruptible="any",
+    interruptSensitivity="low", ignoreBackchannel="true", echoPromptFiltering="true",
+    dtmfDetection="true", non-PCI domain hints, and pre-declared <Language> blocks for en-US, es-US, vi-VN).
+  - Full WebSocket JSON event lifecycle: setup, prompt (with ambient-noise filler filtering),
+    text streaming tokens (with interruptible=False on critical write confirmations & BEC alerts),
+    interrupt (barge-in cancellation with sub-250ms road-noise/cab-echo spike guard),
     dtmf (1=confirm, 2=cancel, 0=repeat, 3=vi-VN, 4=es-US), dynamic language
     switching, and clean {"type": "end"} teardown on goodbye.
   - Natural multi-item pending queue (list 5+ items across turns or in one breath
@@ -50,6 +51,8 @@ from product.core.voice_policy import (
     TurnBudget,
     detect_voice_prompt_injection,
     fold_vietnamese_ascii,
+    is_ambient_noise_prompt,
+    is_short_noise_interrupt,
     sanitize_for_tts,
 )
 
@@ -491,6 +494,19 @@ class ConversationRelaySession:
     last_dtmf_at: float = -10.0
     last_pii_redacted: tuple[str, ...] = ()
     relay_errors: list[dict[str, Any]] = field(default_factory=list)
+    ignored_noise_prompts: int = 0
+    ignored_noise_interrupts: int = 0
+
+    def record_ignored_noise_prompt(self, raw_text: str) -> None:
+        """Record a filtered road-noise / filler STT frame without polluting LLM history."""
+        self.ignored_noise_prompts += 1
+        self.transcript_log.append(
+            {
+                "event": "prompt_ignored_noise",
+                "lang": self.active_lang,
+                "text": " ".join(raw_text.strip().split())[:60],
+            }
+        )
 
     def _sync_pending_head(self) -> None:
         if self.pending_queue:
@@ -679,7 +695,7 @@ class ConversationRelaySession:
         }[self.active_lang]
         self.last_readback = reply
         self.record_assistant_turn(reply)
-        return stream_text_frames(reply)
+        return stream_text_frames(reply, interruptible=False)
 
     def _answer_voice_query(self, kind: str, target: str) -> list[dict[str, Any]]:
         res = self.store.query_vendor_or_summary(target if kind == "vendor" else "")
@@ -853,8 +869,25 @@ class ConversationRelaySession:
         return []
 
     def _handle_interrupt(self, message: Mapping[str, Any]) -> list[dict[str, Any]]:
-        self.active_generation_id += 1
         partial = str(message.get("utteranceUntilInterrupt", "")).strip()
+        raw_dur = message.get("durationUntilInterruptMs", 0)
+        try:
+            dur_ms = max(0, int(raw_dur or 0))
+        except (TypeError, ValueError):
+            dur_ms = 0
+
+        if is_short_noise_interrupt(message):
+            self.ignored_noise_interrupts += 1
+            self.transcript_log.append(
+                {
+                    "event": "interrupt_ignored_noise",
+                    "utterance_until_interrupt": partial,
+                    "duration_ms": dur_ms,
+                }
+            )
+            return []
+
+        self.active_generation_id += 1
         if partial:
             self.interrupted_utterances.append(partial)
 
@@ -871,11 +904,6 @@ class ConversationRelaySession:
                     self.conversation_history.pop(idx)
                 break
 
-        raw_dur = message.get("durationUntilInterruptMs", 0)
-        try:
-            dur_ms = max(0, int(raw_dur or 0))
-        except (TypeError, ValueError):
-            dur_ms = 0
         self.transcript_log.append(
             {
                 "event": "interrupt",
@@ -918,7 +946,7 @@ class ConversationRelaySession:
             self._sync_pending_head()
             self.last_readback = ""
             self.last_commit_result = {"status": "BLOCKED_FRAUD"}
-            return self.last_commit_result, stream_text_frames(blocked)
+            return self.last_commit_result, stream_text_frames(blocked, interruptible=False)
 
         batch = list(self.pending_queue)
         self.pending_queue.clear()
@@ -986,7 +1014,7 @@ class ConversationRelaySession:
                 "es-US": f"Ya guardado como registro {last_rec_id}, código {spoken_code}. Sin duplicado.",
                 "vi-VN": f"Đơn này đã được lưu ở mã {last_rec_id}, mã kiểm toán {spoken_code}, không ghi trùng.",
             }[self.active_lang]
-            return self.last_commit_result, stream_text_frames(dup_msg)
+            return self.last_commit_result, stream_text_frames(dup_msg, interruptible=False)
 
         if len(committed) == 1:
             saved_msg = {
@@ -1005,7 +1033,7 @@ class ConversationRelaySession:
             }[self.active_lang]
         self.last_readback = saved_msg
         self.record_assistant_turn(saved_msg)
-        return self.last_commit_result, stream_text_frames(saved_msg)
+        return self.last_commit_result, stream_text_frames(saved_msg, interruptible=False)
 
     def _commit_pending(self) -> list[dict[str, Any]]:
         _, frames = self.commit_pending_with_receipt()
@@ -1341,6 +1369,8 @@ class ConversationRelaySession:
             "confirmed_in_call_count": len(self.confirmed_in_call),
             "last_readback": self.last_readback,
             "interrupted_count": len(self.interrupted_utterances),
+            "ignored_noise_prompts": self.ignored_noise_prompts,
+            "ignored_noise_interrupts": self.ignored_noise_interrupts,
             "pii_redacted": list(self.last_pii_redacted),
             "relay_errors_count": len(self.relay_errors),
             "transcript_tail": self.transcript_log[-16:],
@@ -1393,6 +1423,10 @@ class ConversationRelaySession:
         )
 
         if not transcript:
+            return []
+
+        if is_ambient_noise_prompt(transcript):
+            self.record_ignored_noise_prompt(transcript)
             return []
 
         low = transcript.lower().strip(" .!?")

@@ -1,6 +1,6 @@
 # Contract & Technical Debt Roadmap (`DEBT_ROADMAP.md`) — ledgervoice-ai
 
-- **Updated:** `2026-12-29 08:20 UTC`
+- **Updated:** `2026-12-29 08:37 UTC`
 - **Open Debts:** `0` | **Resolved:** `0`
 
 ## 1. Open Debts (Prioritized for 20% Maintenance Cadence)
